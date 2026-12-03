@@ -1,4 +1,4 @@
-# Odds budget follows the Odds API billing cycle
+# Odds budget follows the Odds API billing cycle [SHIPPED 2026-12-03]
 
 ## Problem
 
