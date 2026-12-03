@@ -221,7 +221,7 @@ export function cycleFrame(now, cycleStartIso, resetDay) {
 export function getOddsBudget() {
   const now = new Date();
   const dayOfMonth = now.getUTCDate();
-  const daysInMonth = new Date(now.getUTCFullYear(), now.getUTCMonth() + 1, 0).getUTCDate();
+  const daysInMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
   const used = budget.used || 0;
   const cap = oddsApi.monthlyBudget || 0;
   const cycleResetDay = oddsApi.cycleResetDay ?? null;
