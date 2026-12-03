@@ -156,6 +156,22 @@ if (clean(env.ODDS_POSTTIP_MIN) !== '' && POSTTIP_ASKED_MIN === null) {
 }
 const ODDS_POSTTIP_MIN = POSTTIP_ASKED_MIN ?? POSTTIP_DEFAULT_MIN;
 
+// ── The Odds API billing-cycle anniversary day (D113) ───────────
+// The API's credit counter resets on ITS anniversary day, not the 1st. Unset,
+// the odds agent learns the cycle at the first reset it observes (a jump in
+// x-requests-remaining) and paces against the calendar until then. Set, the
+// cycle is known from deploy day. 1–28 only: the API clamps anniversaries to
+// the month's length and so do we, so 29–31 would describe a day that does
+// not exist in February — rejected rather than guessed. Read through intEnv
+// for the same reason as ODDS_POSTTIP_MIN above; a rejected value warns once
+// and names the variable, never the value (D80).
+const CYCLE_RESET_DAY_ASKED = intEnv(env.ODDS_CYCLE_RESET_DAY, null);
+const ODDS_CYCLE_RESET_DAY = (CYCLE_RESET_DAY_ASKED !== null && CYCLE_RESET_DAY_ASKED >= 1 && CYCLE_RESET_DAY_ASKED <= 28)
+  ? CYCLE_RESET_DAY_ASKED : null;
+if (clean(env.ODDS_CYCLE_RESET_DAY) !== '' && ODDS_CYCLE_RESET_DAY === null) {
+  console.warn('[config] ODDS_CYCLE_RESET_DAY is not an integer in 1..28 — ignored; the billing cycle will be learned at the first observed reset');
+}
+
 // The Odds API sport keys. Soccer covers 7 leagues we care about.
 const SPORTS = {
   MLB: { key: 'baseball_mlb', emoji: '⚾', hasTotals: true },
@@ -379,6 +395,9 @@ const config = {
     // The tail for every OTHER sport, in minutes. The odds agent clamps this
     // to its own full-tail length — the bound lives where the tail does.
     postTipMin: ODDS_POSTTIP_MIN,
+    // The billing cycle's anniversary day (1–28) or null = learn it from the
+    // first observed reset (D113).
+    cycleResetDay: ODDS_CYCLE_RESET_DAY,
     base: 'https://api.the-odds-api.com/v4',
   },
 

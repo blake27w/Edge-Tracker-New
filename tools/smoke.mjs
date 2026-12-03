@@ -1013,6 +1013,63 @@ ok('the ceilings payload is covered by a test',
   /getOddsCeilings/.test(ceilTestSrc) && /POOL fraction/.test(ceilTestSrc) && /denom is null/.test(ceilTestSrc),
   "D61's crossover is the live hazard: sportCap() sums to the entire month, and `denom: null` is a different claim from \"every sport\" (D65)");
 
+// ── 14a. The odds budget follows the API's billing cycle (D113) ──
+// The pull-up — `budget.used = Math.max(budget.used, Math.round(used))` — is
+// what dragged a reset cycle back to the old cycle's 19,255 and throttled the
+// governor ×4 over 17.7k idle credits. The header's `remaining` is the single
+// truth now; the cycle state rides the season sentinel under `_cycle`.
+const oddsCode = codeOnly(oddsSrc);
+ok('the x-requests-used pull-up is gone',
+  !/Math\.max\(budget\.used,\s*Math\.round\(used\)\)/.test(oddsCode)
+  && /budget\.used = Math\.max\(0, oddsApi\.monthlyBudget - Math\.round\(remaining\)\)/.test(oddsCode),
+  'used must be monthlyBudget − remaining when a header is present; a max() against our own counter is monotonic across the API\'s reset');
+ok('the cycle state is written on the sentinel and split off at read',
+  /by_sport:\s*\{\s*\.\.\.seasonState,\s*_cycle:\s*cycleState\s*\}/.test(oddsCode)
+  && /const \{ _cycle, \.\.\.season \} = rows\[0\]\.by_sport/.test(oddsCode)
+  && /cycleState = readCycleState\(_cycle\)/.test(oddsCode),
+  'seasonVerdicts iterates SPORTS, so a `_cycle` key left inside seasonState is dropped at `seasonState = nextState` and the cycle resets every process');
+ok('a reset is detected only from a header jump, and the first header never detects',
+  /export function isCycleReset\(/.test(oddsCode) && /RESET_JUMP_FRAC = 0\.10/.test(oddsCode)
+  && /if \(prevRemaining == null \|\| remaining == null\) return false/.test(oddsCode)
+  && /isCycleReset\(cycleState\.lastRemaining, remaining, oddsApi\.monthlyBudget\)/.test(oddsCode),
+  'local decrements never raise `remaining`, so only a header can trigger it; the first-ever header has nothing to compare against');
+ok('/budget publishes the cycle frame and the source of `used`',
+  /cycleStart: f\.cycleStart/.test(oddsCode) && /cycleSource: f\.cycleSource/.test(oddsCode)
+  && /source: budget\.source/.test(oddsCode) && /lastRemaining: cycleState\.lastRemaining/.test(oddsCode)
+  && /cycleStart: null, cycleEnd: null, cycleDay: null, cycleDays: null/.test(oddsCode),
+  '"cycle unknown" and "day N of M" must never read the same — the unknown frame is all nulls, not a day count');
+ok('the governor paces against the cycle frame',
+  /const \{ frac \} = cycleFrame\(new Date\(\), cycleState\.start, oddsApi\.cycleResetDay \?\? null\)/.test(oddsCode)
+  && !/getUTCDate\(\) - 1 \+ now\.getUTCHours\(\) \/ 24/.test(oddsCode),
+  'calendar dayFrac with cycle-based `used` is the ×4 bug with the pull-up removed');
+ok('the run summary names the source and the cycle',
+  /credits \$\{budget\.used\}\/\$\{oddsApi\.monthlyBudget\} \(\$\{budget\.remaining\} left, \$\{budget\.source\}\)/.test(oddsSrc)
+  && /'cycle: unknown'/.test(oddsSrc) && /cycle d\$\{frame\.cycleDay\}\/\$\{frame\.cycleDays\}/.test(oddsSrc),
+  'a `used` that is our own counter and one that is the API\'s must not print the same');
+ok('paceRatio > 1 is still not an alarm anywhere in the agents',
+  !/paceRatio\s*>\s*1\b/.test(codeOnly(oddsSrc) + codeOnly(watchdogSrc) + codeOnly(server)),
+  'D87/#134: on a football month paceRatio IS projectedMonthly/budget and reads over 1 by design');
+ok('ODDS_CYCLE_RESET_DAY is read through intEnv and range-checked 1–28',
+  /intEnv\(env\.ODDS_CYCLE_RESET_DAY, null\)/.test(cfgSrc)
+  && /CYCLE_RESET_DAY_ASKED >= 1 && CYCLE_RESET_DAY_ASKED <= 28/.test(cfgSrc)
+  && /cycleResetDay: ODDS_CYCLE_RESET_DAY/.test(cfgSrc)
+  && /ODDS_CYCLE_RESET_DAY is not an integer in 1\.\.28/.test(cfgSrc),
+  'a blank dashboard paste must be unset, not day 0; 29–31 describe a day February does not have');
+ok('.env.example documents ODDS_CYCLE_RESET_DAY',
+  /# ODDS_CYCLE_RESET_DAY=/.test(envExample) && /29–31 are REJECTED/.test(envExample) && /LEARNED at the first observed reset/.test(envExample),
+  'the knob, the rejected range and the unset behaviour are the three things an operator asks');
+ok('the Budget panel prefers the cycle day and names the cycle',
+  /sigNum\(b\.cycleDay\|\|b\.dayOfMonth\)\+' of '\+sigNum\(b\.cycleDays\|\|b\.daysInMonth\)/.test(html)
+  && /b\.cycleStart\?'cycle from '\+b\.cycleStart\.slice\(0,10\):\(b\.month\|\|''\)/.test(html)
+  && /var d=b\.cycleDay\|\|b\.dayOfMonth\|\|0,dim=b\.cycleDays\|\|b\.daysInMonth\|\|0;/.test(html)
+  && /\(b\.cycleDay\|\|b\.dayOfMonth\)\+' of '\+\(b\.cycleDays\|\|b\.daysInMonth\)/.test(html),
+  'an old backend publishes no cycle fields, so every read falls back to the calendar value it showed before');
+const cycleTest = await readFile(join(root, 'edge-tracker-agents/test/odds-budget-cycle.test.js'), 'utf8').catch(() => '');
+ok('the cycle is covered by a test on a pinned clock',
+  /mock\.timers\.enable\(\{ apis: \['Date'\]/.test(cycleTest) && /19255/.test(cycleTest) && /17706/.test(cycleTest)
+  && /isCycleReset/.test(cycleTest) && /_cycle/.test(cycleTest) && /throttle ×4/.test(cycleTest),
+  'the Dec 3 numbers are the live evidence; the test must reproduce them, not a convenient pair');
+
 // ── 14b. The mission-control skin ────────────────────────────────
 // Blake uses the rest of the PWA on his phone every day, so the HUD is a
 // property of the Signal view's root (.sighud), never of body: the grid, the

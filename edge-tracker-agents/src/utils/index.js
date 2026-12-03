@@ -110,7 +110,7 @@ export async function getClaudeUsage() {
   const u = claudeUsage;
   const now = new Date();
   const day = now.getUTCDate();
-  const dim = new Date(now.getUTCFullYear(), now.getUTCMonth() + 1, 0).getUTCDate();
+  const dim = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
   return {
     model: config.anthropic.model,
     month: u.month,
