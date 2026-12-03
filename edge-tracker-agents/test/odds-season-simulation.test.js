@@ -195,7 +195,7 @@ before(async () => {
     log.set(d, {
       day: d, date: ymd(d), summary: r.summary,
       denom: p.denom.slice().sort(), season: clone(p.season), ceilings: clone(p.ceilings), sumAlloc: p.sumAlloc,
-      bySport: clone(b.bySport), used: b.used, remaining: b.remaining, month: b.month,
+      bySport: clone(b.bySport), used: b.used, remaining: b.remaining, month: b.month, source: b.source,
       oracle: oracleStep(d, b.bySport),
       sentinel: clone(table.get('odds-season|state')?.by_sport || null),
       hasBudget: Object.fromEntries(Object.keys(SPORTS).map((s) => [s, mod.hasOddsBudget(0, s)])),
@@ -417,13 +417,19 @@ test('a released sport never accrues spend; an active sport is billed exactly 3 
         }
       }
     }
-    // Credits = 3 per call (no x-requests-last header), and `used` is their sum.
+    // Credits = 3 per call (no x-requests-last header), and `used` is their sum
+    // — while the counter is OURS (`source: 'local'`). On the days the API's
+    // header is present (Dec 13–31, `remaining: '0'`) the header is the single
+    // truth (D113): `used` is budget − remaining, and bySport is attribution
+    // only, so the two legitimately disagree there.
     const callsToday = oddsCalls.filter((c) => c.day === s.day);
     const base = (prev && prev.month === s.month) ? prev.used : 0;
-    if (s.remaining > 0 || s.day === DEC13) {
+    if (s.source === 'local') {
       assert.equal(s.used, base + callsToday.length * 3, `day ${s.day}: used ${s.used} vs ${base} + 3 x ${callsToday.length}`);
+      assert.equal(s.used, Object.values(s.bySport).reduce((a, b) => a + b, 0), `day ${s.day}: used must equal the sum of bySport`);
+    } else {
+      assert.equal(s.used, BUDGET - s.remaining, `day ${s.day}: with a header, used must be budget − remaining`);
     }
-    assert.equal(s.used, Object.values(s.bySport).reduce((a, b) => a + b, 0), `day ${s.day}: used must equal the sum of bySport`);
     prev = s;
   }
   // A live sport is fetched on exactly its active keys: SOCCER's weekend is three leagues, its midweek one.
@@ -443,6 +449,7 @@ test('the sentinel is written on every run day, is month-independent, and is nev
     assert.deepEqual({ month: w[0].row.month, used: w[0].row.used, budget: w[0].row.budget }, { month: 'state', used: 0, budget: 0 });
     assert.equal(w[0].row.by_sport.TENNIS, undefined, 'oddsSkip sports accumulate no season state');
     for (const [sp, e] of Object.entries(w[0].row.by_sport)) {
+      if (sp === '_cycle') continue;                       // the billing-cycle blob (D113), not a sport
       assert.match(e.first, /^\d{4}-\d{2}-\d{2}$/, `${sp}.first`);
       assert.ok(e.last === null || /^\d{4}-\d{2}-\d{2}$/.test(e.last), `${sp}.last`);
       assert.ok(Number.isInteger(e.quiet) && e.quiet >= 0, `${sp}.quiet`);

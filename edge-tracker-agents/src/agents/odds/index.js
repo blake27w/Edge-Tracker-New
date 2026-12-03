@@ -98,12 +98,105 @@ const { oddsApi, SPORTS, BOOKS, BOOK_LABELS } = config;
 const budget = {
   month: monthKey(),
   used: 0,
-  bySport: {},      // sport -> requests used this month
+  bySport: {},      // sport -> requests used this cycle
   remaining: oddsApi.monthlyBudget,
   loaded: false,
+  // 'header' once a response has carried x-requests-remaining; 'local' while
+  // the counter is our own increment (between headers, or before the first).
+  source: 'local',
 };
 
+// ── The API's billing cycle, not the calendar month (D113) ──
+// The Odds API counts credits over ITS cycle (anniversary day, ~the 2nd), and
+// our counter used to be per calendar month and pulled UP to the header's
+// x-requests-used — so on Dec 1 the reset-to-0 counter was dragged back to the
+// old cycle's 19,255, the API reset the next day and `remaining` jumped to
+// 17,706, and the monotonic `used` sat at 96% of the budget on day 3 while
+// 17.7k real credits went unspent (the governor throttled MID/IDLE ×4).
+//
+// So: when a response carries x-requests-remaining, `remaining` IS the truth
+// and `used = monthlyBudget − remaining` — no max(), no monotonicity. A jump
+// UP in `remaining` of more than RESET_JUMP_FRAC of the budget is the API's
+// cycle resetting, and only a header can produce one: local decrements never
+// raise `remaining`, and sub-threshold jitter from parallel consumers cannot
+// reach it. The cycle state rides the season sentinel row under the reserved
+// key `_cycle` (no DDL, D69/D70), split off at read and merged at write so the
+// season code — which iterates SPORTS — never sees it and never drops it.
+let cycleState = { start: null, lastRemaining: null, lastSeenAt: null, resets: [] };
+const DAY_MS = 86_400_000;
+// 10% of the budget (2,000 on starter). Other consumers would have to burn
+// more than that between two of our responses to fake one, and that is spend
+// — the wrong direction, so no false reset is possible from spend alone.
+export const RESET_JUMP_FRAC = 0.10;
+
 function monthKey() { return new Date().toISOString().slice(0, 7); }
+// The month row's key: the cycle's start date when the cycle is known
+// (observed or seeded from the override), the calendar month otherwise — so
+// a calendar rollover does nothing and the API's reset starts a fresh row.
+function cycleKey() {
+  const f = cycleFrame(new Date(), cycleState.start, oddsApi.cycleResetDay ?? null);
+  return f.cycleStart ? f.cycleStart.slice(0, 10) : monthKey();
+}
+
+export function isCycleReset(prevRemaining, remaining, monthlyBudget) {
+  if (prevRemaining == null || remaining == null) return false;   // first-ever header records, never detects
+  if (!Number.isFinite(prevRemaining) || !Number.isFinite(remaining)) return false;
+  return remaining - prevRemaining > RESET_JUMP_FRAC * (monthlyBudget || 0);
+}
+
+// Where `now` sits in the billing cycle. Pure. `cycleStartIso` is the observed
+// start (null if never seen); `resetDay` is the operator's anniversary day
+// (1–28) or null. Anniversary = resetDay if set, else the start's UTC day of
+// month; cycleEnd = the first occurrence of that day after the start, clamped
+// to the month's length (Jan 30 → Feb 28). With the override and no observed
+// start, the start is seeded to the most recent occurrence of that day — so
+// the cycle can be made known on deploy day. With neither, the frame is the
+// calendar month and `cycleStart`/`cycleEnd`/`cycleDay`/`cycleDays` are null:
+// "unknown" must never print as a cycle.
+export function cycleFrame(now, cycleStartIso, resetDay) {
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  const nowD = new Date(nowMs);
+  const day = Number.isInteger(resetDay) && resetDay >= 1 && resetDay <= 28 ? resetDay : null;
+  const parsed = typeof cycleStartIso === 'string' ? Date.parse(cycleStartIso) : NaN;
+  let startMs = null;
+  let cycleSource = 'calendar';
+  if (Number.isFinite(parsed)) {
+    startMs = parsed; cycleSource = 'observed';
+  } else if (day != null) {
+    startMs = Date.UTC(nowD.getUTCFullYear(), nowD.getUTCMonth(), day);
+    if (startMs > nowMs) startMs = Date.UTC(nowD.getUTCFullYear(), nowD.getUTCMonth() - 1, day);
+    cycleSource = 'override';
+  }
+  if (startMs == null) {
+    const y = nowD.getUTCFullYear(), m = nowD.getUTCMonth();
+    const daysInMonth = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+    const elapsed = nowMs - Date.UTC(y, m, 1);
+    return {
+      cycleStart: null, cycleEnd: null, cycleDay: null, cycleDays: null, overdue: false,
+      frac: Math.min(1, Math.max(0.02, elapsed / (daysInMonth * DAY_MS))), cycleSource,
+    };
+  }
+  const start = new Date(startMs);
+  const anniv = day ?? start.getUTCDate();
+  const occurrence = (y, m) => {
+    const len = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+    return Date.UTC(y, m, Math.min(anniv, len),
+      start.getUTCHours(), start.getUTCMinutes(), start.getUTCSeconds(), start.getUTCMilliseconds());
+  };
+  let endMs = occurrence(start.getUTCFullYear(), start.getUTCMonth());
+  if (endMs <= startMs) endMs = occurrence(start.getUTCFullYear(), start.getUTCMonth() + 1);
+  const cycleDays = Math.round((endMs - startMs) / DAY_MS);
+  const elapsed = Math.max(0, nowMs - startMs);
+  return {
+    cycleStart: start.toISOString(),
+    cycleEnd: new Date(endMs).toISOString(),
+    cycleDay: Math.floor(elapsed / DAY_MS) + 1,
+    cycleDays,
+    overdue: nowMs > endMs,
+    frac: Math.min(1, Math.max(0.02, elapsed / (cycleDays * DAY_MS))),
+    cycleSource,
+  };
+}
 
 export function getOddsBudget() {
   const now = new Date();
@@ -111,8 +204,15 @@ export function getOddsBudget() {
   const daysInMonth = new Date(now.getUTCFullYear(), now.getUTCMonth() + 1, 0).getUTCDate();
   const used = budget.used || 0;
   const cap = oddsApi.monthlyBudget || 0;
-  // Straight-line pace projection for the full month.
-  const projectedMonthly = dayOfMonth > 0 ? Math.round((used / dayOfMonth) * daysInMonth) : used;
+  const cycleResetDay = oddsApi.cycleResetDay ?? null;
+  const f = cycleFrame(now, cycleState.start, cycleResetDay);
+  // Pace is measured against the billing cycle when it is known and against
+  // the calendar month otherwise. `dayOfMonth`/`daysInMonth` below stay the
+  // calendar values — their names are honest; the cycle has its own fields.
+  const dayN = f.cycleDay ?? dayOfMonth;
+  const daysN = f.cycleDays ?? daysInMonth;
+  // Straight-line pace projection for the full cycle.
+  const projectedMonthly = dayN > 0 ? Math.round((used / dayN) * daysN) : used;
   return {
     tier: oddsApi.tier,
     month: budget.month,
@@ -122,13 +222,24 @@ export function getOddsBudget() {
     bySport: budget.bySport,
     dayOfMonth,
     daysInMonth,
-    perDay: dayOfMonth > 0 ? Math.round((used / dayOfMonth) * 10) / 10 : 0,
+    perDay: dayN > 0 ? Math.round((used / dayN) * 10) / 10 : 0,
     projectedMonthly,
     pctUsed: cap ? Math.round((used / cap) * 1000) / 10 : 0,
-    // Burn-rate vs the month's progress: paceRatio > 1 = spending faster than
-    // linear (creep). monthPct = how much of the month has elapsed.
-    monthPct: daysInMonth > 0 ? Math.round((dayOfMonth / daysInMonth) * 1000) / 10 : 0,
-    paceRatio: (cap && dayOfMonth > 0) ? Math.round(((used / cap) / (dayOfMonth / daysInMonth)) * 100) / 100 : null,
+    // Burn-rate vs the cycle's progress: paceRatio > 1 = spending faster than
+    // linear (creep) — a tile, not an alarm (D87). monthPct = how much of the
+    // cycle has elapsed.
+    monthPct: daysN > 0 ? Math.round((dayN / daysN) * 1000) / 10 : 0,
+    paceRatio: (cap && dayN > 0) ? Math.round(((used / cap) / (dayN / daysN)) * 100) / 100 : null,
+    // The billing cycle (D113). All null while the cycle is unknown.
+    cycleStart: f.cycleStart,
+    cycleEnd: f.cycleEnd,
+    cycleDay: f.cycleDay,
+    cycleDays: f.cycleDays,
+    cycleResetDay,
+    cycleSource: f.cycleSource,
+    source: budget.source,
+    lastRemaining: cycleState.lastRemaining,
+    lastHeaderAt: cycleState.lastSeenAt,
     // Reserve below which discretionary scanners (props/tennis/derivatives) pause.
     reserve: config.rules.oddsReserve,
     discretionaryActive: budget.remaining > config.rules.oddsReserve,
@@ -545,25 +656,59 @@ export function seasonDenominator(verdicts, bySport) {
   return { denom, season };
 }
 
+// The persisted `_cycle` blob, type-checked. A row written by an older build
+// has no `_cycle` at all; a malformed one (hand-edited, or a future shape)
+// must not seed a start that does not parse or a remaining that is not a
+// number — either would print as a cycle that was never observed. Anything
+// off → defaults, and the cycle is learned again at the next reset.
+function readCycleState(raw) {
+  const dflt = { start: null, lastRemaining: null, lastSeenAt: null, resets: [] };
+  if (!raw || typeof raw !== 'object') return dflt;
+  const isoOrNull = (v) => v === null || v === undefined || (typeof v === 'string' && Number.isFinite(Date.parse(v)));
+  if (!isoOrNull(raw.start) || !isoOrNull(raw.lastSeenAt)) return dflt;
+  if (!(raw.lastRemaining === null || raw.lastRemaining === undefined || Number.isFinite(raw.lastRemaining))) return dflt;
+  return {
+    start: raw.start ?? null,
+    lastRemaining: raw.lastRemaining ?? null,
+    lastSeenAt: raw.lastSeenAt ?? null,
+    resets: Array.isArray(raw.resets) ? raw.resets.filter((s) => typeof s === 'string').slice(-3) : [],
+  };
+}
+
 async function loadBudget() {
-  const m = monthKey();
+  // The sentinel FIRST, once per process: the cycle state it carries decides
+  // which month row is ours. After that the in-memory state is the authority —
+  // this process is the only writer of it — so a key change mid-process (the
+  // override's anniversary passing, or a detected reset) re-reads only the
+  // month row, as a calendar rollover always did.
+  //
+  // The season sentinel is month-independent (`month: 'state'`) — a month
+  // rollover must not reset a sport's season clock. A failed read leaves it
+  // `{}`, which reseeds every sport and so holds every sport in: tight.
+  if (!budget.loaded) {
+    try {
+      const rows = await db.select('api_usage', '*', { match: SEASON_ROW });
+      if (rows[0] && rows[0].by_sport && typeof rows[0].by_sport === 'object') {
+        // `_cycle` is not a sport. seasonVerdicts iterates SPORTS, so left in
+        // here it would be silently dropped at `seasonState = nextState`.
+        const { _cycle, ...season } = rows[0].by_sport;
+        seasonState = season;
+        cycleState = readCycleState(_cycle);
+      }
+    } catch (e) { /* DB optional */ }
+  }
+  const m = cycleKey();
   if (budget.loaded && budget.month === m) return;
   budget.month = m;
   budget.used = 0;
   budget.bySport = {};
+  budget.source = 'local';
   try {
     const rows = await db.select('api_usage', '*', { match: { provider: 'odds', month: m } });
     if (rows[0]) {
       budget.used = rows[0].used || 0;
       budget.bySport = rows[0].by_sport || {};
     }
-  } catch (e) { /* DB optional */ }
-  // The season sentinel is month-independent (`month: 'state'`) — a month
-  // rollover must not reset a sport's season clock. A failed read leaves it
-  // `{}`, which reseeds every sport and so holds every sport in: tight.
-  try {
-    const rows = await db.select('api_usage', '*', { match: SEASON_ROW });
-    if (rows[0] && rows[0].by_sport && typeof rows[0].by_sport === 'object') seasonState = rows[0].by_sport;
   } catch (e) { /* DB optional */ }
   budget.remaining = Math.max(0, oddsApi.monthlyBudget - budget.used);
   budget.loaded = true;
@@ -596,8 +741,10 @@ async function persistBudget() {
   // reportDegraded latches for its full TTL and goes on repeating an obsolete
   // reason (D73).
   try {
+    // `_cycle` merged at write, split at read (loadBudget): the season state
+    // proper stays per-sport objects, the month row stays numbers-only.
     await db.upsert('api_usage', {
-      ...SEASON_ROW, used: 0, budget: 0, by_sport: seasonState,
+      ...SEASON_ROW, used: 0, budget: 0, by_sport: { ...seasonState, _cycle: cycleState },
       updated_at: new Date().toISOString(),
     }, 'provider,month');
     if (seasonWriteFailRuns > 0) {
@@ -637,16 +784,63 @@ const hdrNum = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 
+//
+// The header's `remaining` is the single source of truth (D113): with it,
+// `used = monthlyBudget − remaining`, never max()'d against our own counter —
+// the pull-up is what dragged a reset cycle back to 19,255. x-requests-used is
+// NOT used for `used`: the header pair sums to the PLAN's quota, which can
+// disagree with ODDS_API_TIER, and one budget number beats two; the mismatch
+// is logged once instead. The local increment survives only as the
+// between-headers fallback, and is what `source: 'local'` means.
+let driftLogged = false;          // once per run (reset in run())
+let planMismatchLogged = false;   // once per process
+let cycleResetPending = false;    // reported by the next run() summary
+
+function startNewCycle(nowIso) {
+  const prev = cycleState.start;
+  cycleState.start = nowIso;
+  cycleState.resets = [...cycleState.resets, nowIso].slice(-3);
+  budget.month = cycleKey();
+  budget.used = 0;
+  budget.bySport = {};
+  cycleResetPending = true;
+  logger.info('odds', `billing cycle reset detected — x-requests-remaining jumped by more than ${Math.round(RESET_JUMP_FRAC * 100)}% of the budget; new cycle from ${nowIso.slice(0, 10)}${prev ? ` (previous ${prev.slice(0, 10)})` : ' (first observed)'}, per-sport counters zeroed`);
+}
+
 function recordSpend(sport, hdr) {
   const last = hdr ? hdrNum(hdr.last) : null;
   const cost = last != null ? Math.max(1, Math.round(last)) : 3;
   budget.used += cost;
   budget.bySport[sport] = (budget.bySport[sport] || 0) + cost;
-  const used = hdr ? hdrNum(hdr.used) : null;
-  if (used != null) budget.used = Math.max(budget.used, Math.round(used));
   const remaining = hdr ? hdrNum(hdr.remaining) : null;
-  if (remaining != null) budget.remaining = remaining;
-  else budget.remaining = Math.max(0, oddsApi.monthlyBudget - budget.used);
+  if (remaining == null) {
+    // No header: a non-200, or a stripped response. Our counter stands, and
+    // `remaining` is derived from it — never zeroed by an absent value (D10).
+    budget.remaining = Math.max(0, oddsApi.monthlyBudget - budget.used);
+    budget.source = 'local';
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  const reset = isCycleReset(cycleState.lastRemaining, remaining, oddsApi.monthlyBudget);
+  if (reset) startNewCycle(nowIso);
+  const localUsed = budget.used;
+  budget.remaining = remaining;
+  budget.used = Math.max(0, oddsApi.monthlyBudget - Math.round(remaining));
+  budget.source = 'header';
+  cycleState.lastRemaining = remaining;
+  cycleState.lastSeenAt = nowIso;
+  // Drift between our counter and the API's is expected (other consumers, a
+  // restart mid-cycle) and the header wins; it is logged, once per run, so a
+  // large one is visible without being noise. A reset run drifts by design.
+  if (!reset && !driftLogged && Math.abs(localUsed - budget.used) > Math.max(100, 0.05 * oddsApi.monthlyBudget)) {
+    driftLogged = true;
+    logger.info('odds', `credits: local counter ${localUsed} vs API ${budget.used} (${remaining} remaining) — header wins`);
+  }
+  const usedHdr = hdr ? hdrNum(hdr.used) : null;
+  if (usedHdr != null && !planMismatchLogged && Math.round(usedHdr) + Math.round(remaining) !== oddsApi.monthlyBudget) {
+    planMismatchLogged = true;
+    logger.warn('odds', `the API's used+remaining (${Math.round(usedHdr) + Math.round(remaining)}) is not ODDS_MONTHLY_BUDGET (${oddsApi.monthlyBudget}) — the plan's quota and the configured tier disagree; budgeting against the configured number`);
+  }
 }
 
 // ── Adaptive pacing: fetch fast only when it matters ─────────────
@@ -698,10 +892,11 @@ function postTipTailMin() {
 const lastKeyFetch = new Map(); // odds-api league key -> ms of last fetch
 
 function paceMult() {
-  const now = new Date();
-  const daysInMonth = new Date(now.getUTCFullYear(), now.getUTCMonth() + 1, 0).getUTCDate();
-  const dayFrac = Math.max(0.02, (now.getUTCDate() - 1 + now.getUTCHours() / 24) / daysInMonth);
-  const target = oddsApi.monthlyBudget * dayFrac;
+  // Linear target over the BILLING cycle when it is known, the calendar month
+  // otherwise (D113). The thresholds are unchanged; what changed is that
+  // `budget.used` can no longer be a dead cycle's total.
+  const { frac } = cycleFrame(new Date(), cycleState.start, oddsApi.cycleResetDay ?? null);
+  const target = oddsApi.monthlyBudget * frac;
   if (!target || budget.used <= target) return 1;
   const r = budget.used / target;
   return r <= 1.25 ? 1.5 : r <= 1.6 ? 2.5 : 4;
@@ -1306,6 +1501,7 @@ function normalize(sport, ev, snapshots, movements, stats) {
 async function run() {
   if (!oddsApi.key) return { summary: 'skipped — no ODDS_API_KEY' };
   await loadBudget();
+  driftLogged = false;
 
   // THE SEASON OBSERVATION COMES FIRST, BEFORE THE BUDGET GATE BELOW.
   // /sports is free, so an exhausted month is no reason to stop watching — and
@@ -1587,12 +1783,23 @@ async function run() {
   // transition: the denominator was previously unknowable from anywhere but a
   // model of it (D88), which is why November's analysis had to be inferred.
   const baselineBit = `baseline ${hydr.games}/${hydr.attempted} games → ${hydr.keys} keys rehydrated${hydr.failures ? `, ${hydr.failures} read failures` : ''}, ${stats.staleBaseline} stale-baseline${hydrateFailRuns >= HYDRATE_FAIL_RUNS ? `, reads circuit-broken after ${hydrateFailRuns} failed runs` : ''}${steamDropped ? `, ${steamDropped} too wide for steam` : ''}`;
+  // The billing cycle, stated every run (D113): "unknown" and "day N of M" must
+  // never read the same, and `source` says whether `credits` is the API's
+  // number or our own counter. A reset detected since the last summary — by
+  // this run or by a discretionary consumer between runs — is flagged once.
+  const frame = cycleFrame(new Date(), cycleState.start, oddsApi.cycleResetDay ?? null);
+  const cycleBit = frame.cycleStart
+    ? `cycle d${frame.cycleDay}/${frame.cycleDays} (from ${frame.cycleStart.slice(0, 10)})${frame.overdue ? ', overdue' : ''}`
+    : 'cycle: unknown';
+  const cycleReset = cycleResetPending;
+  cycleResetPending = false;
 
   return {
-    summary: `${allGames.length} games, ${snapshots.length} snapshots (${snapshotsWritten} written${snapshotsLost ? `, ${snapshotsLost} lost` : ''}), ${movements.length} movements · ${baselineBit} · ${calls} calls${skippedPaced ? `, ${skippedPaced} paced` : ''}${mult > 1 ? ` (throttle ×${mult})` : ''} · ${postTipTail.size} sports post-tip tail${postTipTail.size ? ` (${[...new Set(postTipTail.values())].join(', ')})` : ''} · credits ${budget.used}/${oddsApi.monthlyBudget} (${budget.remaining} left)${skippedBudget ? `, ${skippedBudget} budget-skips` : ''}${skippedFootballFloor ? `, ${skippedFootballFloor} held for football (floor ${footballFloor})` : ''} · ${denomBit}`,
+    summary: `${allGames.length} games, ${snapshots.length} snapshots (${snapshotsWritten} written${snapshotsLost ? `, ${snapshotsLost} lost` : ''}), ${movements.length} movements · ${baselineBit} · ${calls} calls${skippedPaced ? `, ${skippedPaced} paced` : ''}${mult > 1 ? ` (throttle ×${mult})` : ''} · ${postTipTail.size} sports post-tip tail${postTipTail.size ? ` (${[...new Set(postTipTail.values())].join(', ')})` : ''} · credits ${budget.used}/${oddsApi.monthlyBudget} (${budget.remaining} left, ${budget.source})${skippedBudget ? `, ${skippedBudget} budget-skips` : ''}${skippedFootballFloor ? `, ${skippedFootballFloor} held for football (floor ${footballFloor})` : ''} · ${cycleBit}${cycleReset ? ' (reset detected)' : ''} · ${denomBit}`,
     gamesMonitored: allGames.length,
     data: {
       games: allGames.length, snapshots: snapshots.length, movements: movements.length, calls,
+      cycleReset,
       // `snapshots` is built, `snapshotsWritten` is persisted. A loss is the
       // difference, named here so a run that lost its batch cannot be read as
       // one that landed it.

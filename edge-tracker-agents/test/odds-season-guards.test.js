@@ -116,9 +116,17 @@ async function scenario({ grace = 14, state = null, monthRow = null, footballOn 
     const p = mod.getOddsCeilings();
     return { day: d, date: ymd(simNow), summary: r.summary, denom: p.denom.slice().sort(), season: clone(p.season),
       sumAlloc: p.sumAlloc, ceilings: clone(p.ceilings), bySport: clone(mod.getOddsBudget().bySport),
-      sentinel: clone(table.get('odds-season|state')?.by_sport || null) };
+      sentinel: seasonOf(table.get('odds-season|state')?.by_sport) };
   };
   return { mod, step };
+}
+// The sentinel's by_sport is the season state plus the billing-cycle blob
+// under `_cycle` (D113), which is not a sport: these snapshots are of the
+// season state, so the blob is split off exactly as the agent splits it.
+function seasonOf(bySport) {
+  if (!bySport) return null;
+  const { _cycle, ...season } = clone(bySport);
+  return season;
 }
 const flipsOf = (snaps) => {
   const f = {};
