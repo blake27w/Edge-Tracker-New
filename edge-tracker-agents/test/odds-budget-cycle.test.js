@@ -57,6 +57,7 @@ const lastWrite = (provider) => writes.filter((w) => w.provider === provider).at
 // ── The feed ───────────────────────────────────────────────────
 // `hdr` is what every odds response carries; null = no usage headers at all.
 let hdr = null;
+let oddsStatus = 200;                                   // the odds endpoint's status; 422 = "no events in window", still billed
 const headersOf = (h) => ({
   get: (name) => (h ? ({ 'x-requests-remaining': h.remaining, 'x-requests-used': h.used, 'x-requests-last': h.last }[name] ?? null) : null),
 });
@@ -67,7 +68,7 @@ global.fetch = async (url) => {
     return { ok: true, status: 200, headers: { get: () => null },
       json: async () => Object.values(SPORTS).map((s) => ({ key: s.key, active: true })) };
   }
-  return { ok: true, status: 200, headers: headersOf(hdr), json: async () => [] };
+  return { ok: oddsStatus === 200, status: oddsStatus, headers: headersOf(hdr), json: async () => [], text: async () => '' };
 };
 
 const cfg = {
@@ -463,4 +464,164 @@ test('a missed reset rolls the frame to the most recent anniversary instead of f
   spend('NFL', { remaining: '19000', last: '3' });
   assert.equal(mod.getOddsBudget().cycleStart, DEC5);
   assert.equal(mod.getOddsBudget().cycleEnd, '2027-01-05T12:00:00.000Z');
+});
+
+// ── 9. Acceptance criteria the plan above left implicit ────────
+// Each starts a fresh process on a cleared table. The clock is advanced between
+// runs by more than the idle fetch interval ×4 (IDLE_MIN 180 min × 4 = 12 h) so the second run FETCHES (the
+// per-key pace gate is `now − lastFetch < ivMs`); a frozen clock would pace-skip
+// every key and the header would never arrive.
+const HOURS = 3600_000;
+
+test('a header with remaining 0 is a VALUE: used = budget, discretionary off, not a reset, and 0 → 0 is not a jump', async () => {
+  resetTable();
+  mock.timers.setTime(Date.parse(DEC3));
+  mod = await fresh();
+  hdr = null;
+  await mod.default.run();                             // boot: sentinel read, nothing known
+  spend('NFL', { remaining: '0', used: '20000', last: '3' });
+  let b = mod.getOddsBudget();
+  assert.equal(b.used, BUDGET);
+  assert.equal(b.remaining, 0);
+  assert.equal(b.source, 'header', '"0" must not fall into the no-header branch');
+  assert.equal(b.discretionaryActive, false);
+  assert.equal(b.cycleStart, null, 'the first header records, never detects');
+  assert.equal(b.lastRemaining, 0);
+  // A second zero: still the header's number, and 0 → 0 is no jump.
+  spend('NBA', { remaining: '0', last: '3' });
+  b = mod.getOddsBudget();
+  assert.equal(b.used, BUDGET, 'the local increment does not creep used past the budget under a zero header');
+  assert.equal(b.remaining, 0);
+  assert.equal(b.source, 'header');
+  assert.equal(b.cycleStart, null);
+  // The exhausted run persists the header's number and says so; no reset logged.
+  hdr = { remaining: '0', used: '20000', last: '3' };
+  const r = await mod.default.run();
+  assert.match(r.summary, /^budget exhausted for 2026-12 \(20000\/20000\)/);
+  const m = lastWrite('odds');
+  assert.equal(m.used, BUDGET);
+  assert.ok(Number.isInteger(m.used));
+  assert.equal(logs.filter((x) => /billing cycle reset detected/.test(x)).length, 0);
+  // And the API coming back from zero IS the jump: the cycle starts, used is 0,
+  // the discretionary consumers wake up.
+  spend('NFL', { remaining: '20000', used: '0', last: '3' });
+  b = mod.getOddsBudget();
+  assert.equal(b.cycleStart, DEC3);
+  assert.equal(b.used, 0);
+  assert.equal(b.remaining, BUDGET);
+  assert.equal(b.discretionaryActive, true);
+  assert.deepEqual(b.bySport, {});
+  assert.equal(b.month, '2026-12-03');
+});
+
+test('a discretionary consumer and the core loop interleaved around one reset: one reset, bySport zeroed once', async () => {
+  resetTable();
+  let now = Date.parse(RESET_AT) - 13 * HOURS;         // Dec 1 14:11Z: the old cycle's last reading
+  mock.timers.setTime(now);
+  table.set('odds|2026-12', { provider: 'odds', month: '2026-12', used: 19255, budget: BUDGET, by_sport: { NFL: 19255 } });
+  mod = await fresh();
+  hdr = { remaining: '745', used: '19255', last: '3' };
+  await mod.default.run();                             // the core loop sees 745 on both sports
+  assert.equal(mod.getOddsBudget().lastRemaining, 745);
+  assert.equal(mod.getOddsBudget().used, 19255);
+  // The discretionary consumer sees the jump FIRST, between runs.
+  mock.timers.setTime(Date.parse(RESET_AT));
+  spend('NBA', { remaining: '17706', used: '2294', last: '3' });
+  let b = mod.getOddsBudget();
+  assert.equal(b.cycleStart, RESET_AT);
+  assert.deepEqual(b.bySport, {}, 'zeroed at the reset — the detecting call\'s own cost belongs to the old cycle');
+  assert.equal(b.used, 2294);
+  // The core loop runs next with the NEW cycle's headers: no second reset, the
+  // per-sport counters accrue from that one zero, the between-runs reset is
+  // reported by this run.
+  mock.timers.setTime(Date.parse(RESET_AT) + 1 * HOURS);   // 14 h after the last fetch
+  hdr = { remaining: '17700', used: '2300', last: '3' };
+  let r = await mod.default.run();
+  assert.equal(r.data.cycleReset, true);
+  assert.equal(r.data.calls, 2, `both keys fetched: ${r.summary}`);
+  b = mod.getOddsBudget();
+  assert.deepEqual(b.bySport, { NFL: 3, NBA: 3 });
+  assert.equal(b.used, 2300);
+  assert.equal(b.month, '2026-12-02');
+  // More interleaving on both sides, every move within jitter: still one reset.
+  spend('NBA', { remaining: '17697', last: '3' });
+  spend('NFL', { remaining: '17800', last: '3' });     // +103: a parallel consumer's rounding, not a cycle
+  mock.timers.setTime(Date.parse(RESET_AT) + 14 * HOURS);  // 13 h on, still Dec 2
+  hdr = { remaining: '17690', used: '2310', last: '3' };
+  r = await mod.default.run();
+  assert.equal(r.data.cycleReset, false);
+  assert.equal(r.data.calls, 2);
+  b = mod.getOddsBudget();
+  assert.deepEqual(b.bySport, { NFL: 9, NBA: 9 }, 'never zeroed a second time');
+  assert.equal(b.used, 2310);
+  assert.equal(b.cycleStart, RESET_AT);
+  assert.equal(logs.filter((x) => /billing cycle reset detected/.test(x)).length, 1, 'exactly one reset');
+  const s = lastWrite('odds-season');
+  assert.deepEqual(s.by_sport._cycle.resets, [RESET_AT]);
+  assert.equal(s.by_sport._cycle.start, RESET_AT);
+  assert.equal(s.by_sport._cycle.lastRemaining, 17690);
+  const m = lastWrite('odds');
+  assert.equal(m.month, '2026-12-02');
+  assert.deepEqual(m.by_sport, { NFL: 9, NBA: 9 });
+  assert.equal(table.get('odds|2026-12').used, 19255, 'the old cycle\'s row is left as it was');
+});
+
+test('a 422 (no events in window) still carries the usage headers: billed, header-sourced, and a reset is seen through it', async (t) => {
+  resetTable();
+  mock.timers.setTime(Date.parse(RESET_AT) - 13 * HOURS);
+  mod = await fresh();
+  oddsStatus = 422;
+  t.after(() => { oddsStatus = 200; });
+  hdr = { remaining: '745', used: '19255', last: '1' };
+  let r = await mod.default.run();
+  let b = mod.getOddsBudget();
+  assert.equal(r.data.games, 0);
+  assert.equal(r.data.calls, 2, 'a 422 is a billed call, counted');
+  assert.equal(b.used, 19255);
+  assert.equal(b.remaining, 745);
+  assert.equal(b.source, 'header');
+  assert.equal(b.lastRemaining, 745);
+  assert.equal(logs.filter((x) => /Odds API 422/.test(x)).length, 0, 'not an error path');
+  assert.match(r.summary, /credits 19255\/20000 \(745 left, header\)/);
+  // The API resets while every sport is between events: detected through the 422.
+  mock.timers.setTime(Date.parse(RESET_AT));
+  hdr = { remaining: '17706', used: '2294', last: '1' };
+  r = await mod.default.run();
+  b = mod.getOddsBudget();
+  assert.equal(b.cycleStart, RESET_AT);
+  assert.equal(b.used, 2294);
+  assert.equal(b.month, '2026-12-02');
+  assert.equal(r.data.cycleReset, true);
+  assert.match(r.summary, /\(reset detected\)/);
+  assert.equal(logs.filter((x) => /billing cycle reset detected/.test(x)).length, 1);
+  assert.equal(lastWrite('odds-season').by_sport._cycle.start, RESET_AT);
+});
+
+test('api_usage.used is always an integer: fractional headers and fractional costs are rounded before the write', async () => {
+  resetTable();
+  mock.timers.setTime(Date.parse(DEC3));
+  mod = await fresh();
+  hdr = { remaining: '17705.5', used: '2294.5', last: '2.5' };
+  await mod.default.run();
+  let b = mod.getOddsBudget();
+  assert.ok(Number.isInteger(b.used), `used ${b.used}`);
+  assert.equal(b.used, BUDGET - Math.round(17705.5));
+  spend('NBA', { last: '0.4' });                       // the local fallback: a fractional cost floors at 1
+  b = mod.getOddsBudget();
+  assert.ok(Number.isInteger(b.used), `used ${b.used}`);
+  assert.equal(b.used, BUDGET - Math.round(17705.5) + 1);
+  assert.ok(Number.isInteger(b.bySport.NBA));
+  spend('NFL', { remaining: '17700.4', last: '1.6' });
+  b = mod.getOddsBudget();
+  assert.ok(Number.isInteger(b.used), `used ${b.used}`);
+  mock.timers.setTime(Date.parse(DEC3) + 5 * HOURS);
+  hdr = null;
+  await mod.default.run();
+  const rows = writes.filter((w) => w.provider === 'odds');
+  assert.ok(rows.length >= 2);
+  for (const w of rows) {
+    assert.ok(Number.isInteger(w.used), `api_usage.used must be an integer — the production column is integer, the numeric DDL is unrun: ${w.used}`);
+    assert.ok(Number.isInteger(w.budget), `budget ${w.budget}`);
+    for (const [k, v] of Object.entries(w.by_sport)) assert.ok(Number.isInteger(v), `by_sport.${k} ${v}`);
+  }
 });
