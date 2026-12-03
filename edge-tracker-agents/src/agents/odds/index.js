@@ -146,13 +146,24 @@ export function isCycleReset(prevRemaining, remaining, monthlyBudget) {
 
 // Where `now` sits in the billing cycle. Pure. `cycleStartIso` is the observed
 // start (null if never seen); `resetDay` is the operator's anniversary day
-// (1–28) or null. Anniversary = resetDay if set, else the start's UTC day of
-// month; cycleEnd = the first occurrence of that day after the start, clamped
-// to the month's length (Jan 30 → Feb 28). With the override and no observed
-// start, the start is seeded to the most recent occurrence of that day — so
-// the cycle can be made known on deploy day. With neither, the frame is the
-// calendar month and `cycleStart`/`cycleEnd`/`cycleDay`/`cycleDays` are null:
-// "unknown" must never print as a cycle.
+// (1–28) or null. Anniversary = the start's own UTC day of month; cycleEnd =
+// the first occurrence of that day after the start, clamped to the month's
+// length (Jan 30 → Feb 28). The override SEEDS and never overrides: with no
+// observed start it places the start at the most recent occurrence of that
+// day — so the cycle can be made known on deploy day — but once a reset has
+// been seen, the reset is the anniversary. Letting the override win there was
+// a silent truncation: ODDS_CYCLE_RESET_DAY=3 with a reset observed on the 2nd
+// made a one-day cycle whose frac clamped at 1 for the next 30 days, and the
+// governor never throttled. The disagreement is warned about in startNewCycle
+// instead. With neither, the frame is the calendar month and
+// `cycleStart`/`cycleEnd`/`cycleDay`/`cycleDays` are null: "unknown" must
+// never print as a cycle.
+//
+// A start whose own anniversary has passed with no reset observed (a cycle
+// that spent under RESET_JUMP_FRAC, so the jump was sub-threshold) is rolled
+// forward to the most recent anniversary — the same seeding the override
+// does — rather than frozen `overdue` at frac 1 with a row key that never
+// changes. `overdue` then means "this frame is assumed, not observed".
 export function cycleFrame(now, cycleStartIso, resetDay) {
   const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
   const nowD = new Date(nowMs);
@@ -176,23 +187,32 @@ export function cycleFrame(now, cycleStartIso, resetDay) {
       frac: Math.min(1, Math.max(0.02, elapsed / (daysInMonth * DAY_MS))), cycleSource,
     };
   }
-  const start = new Date(startMs);
-  const anniv = day ?? start.getUTCDate();
+  const seed = new Date(startMs);
+  const anniv = seed.getUTCDate();
   const occurrence = (y, m) => {
     const len = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
     return Date.UTC(y, m, Math.min(anniv, len),
-      start.getUTCHours(), start.getUTCMinutes(), start.getUTCSeconds(), start.getUTCMilliseconds());
+      seed.getUTCHours(), seed.getUTCMinutes(), seed.getUTCSeconds(), seed.getUTCMilliseconds());
   };
-  let endMs = occurrence(start.getUTCFullYear(), start.getUTCMonth());
-  if (endMs <= startMs) endMs = occurrence(start.getUTCFullYear(), start.getUTCMonth() + 1);
+  let endMs = occurrence(seed.getUTCFullYear(), seed.getUTCMonth());
+  if (endMs <= startMs) endMs = occurrence(seed.getUTCFullYear(), seed.getUTCMonth() + 1);
+  // Roll past every anniversary that has already gone by. `overdue` records
+  // that it happened: the frame below is then the assumed cycle, not one the
+  // headers showed us.
+  const overdue = nowMs > endMs;
+  while (nowMs > endMs) {
+    startMs = endMs;
+    const d = new Date(endMs);
+    endMs = occurrence(d.getUTCFullYear(), d.getUTCMonth() + 1);
+  }
   const cycleDays = Math.round((endMs - startMs) / DAY_MS);
   const elapsed = Math.max(0, nowMs - startMs);
   return {
-    cycleStart: start.toISOString(),
+    cycleStart: new Date(startMs).toISOString(),
     cycleEnd: new Date(endMs).toISOString(),
     cycleDay: Math.floor(elapsed / DAY_MS) + 1,
     cycleDays,
-    overdue: nowMs > endMs,
+    overdue,
     frac: Math.min(1, Math.max(0.02, elapsed / (cycleDays * DAY_MS))),
     cycleSource,
   };
@@ -675,17 +695,43 @@ function readCycleState(raw) {
   };
 }
 
+// Whether the sentinel row has been READ this process — a select that returned,
+// row or no row. Not `budget.loaded`: that flips true whether or not the read
+// succeeded, and a transient failure on the boot read then let the first
+// persistBudget() write `_cycle` from defaults over the stored one — the
+// observed start destroyed by the process that was supposed to restore it.
+// The read is retried every loadBudget() until it succeeds, and the sentinel is
+// not written until it has.
+let sentinelLoaded = false;
+
+// The stored cycle state against what this process has seen since boot (a late
+// first read: recordSpend may already have run on defaults). Per field, the
+// later observation wins; nothing seen is nothing.
+function mergeCycleState(stored, live) {
+  const t = (iso) => (typeof iso === 'string' ? Date.parse(iso) : NaN);
+  const start = (t(live.start) > (t(stored.start) || -Infinity)) ? live.start : stored.start;
+  const liveNewer = t(live.lastSeenAt) > (t(stored.lastSeenAt) || -Infinity);
+  const resets = [...new Set([...stored.resets, ...live.resets])].sort().slice(-3);
+  return {
+    start,
+    lastRemaining: liveNewer ? live.lastRemaining : stored.lastRemaining,
+    lastSeenAt: liveNewer ? live.lastSeenAt : stored.lastSeenAt,
+    resets,
+  };
+}
+
 async function loadBudget() {
-  // The sentinel FIRST, once per process: the cycle state it carries decides
-  // which month row is ours. After that the in-memory state is the authority —
-  // this process is the only writer of it — so a key change mid-process (the
-  // override's anniversary passing, or a detected reset) re-reads only the
-  // month row, as a calendar rollover always did.
+  // The sentinel FIRST, until it has been read once: the cycle state it carries
+  // decides which month row is ours. After that the in-memory state is the
+  // authority — this process is the only writer of it — so a key change
+  // mid-process (the override's anniversary passing, or a detected reset)
+  // re-reads only the month row, as a calendar rollover always did.
   //
   // The season sentinel is month-independent (`month: 'state'`) — a month
   // rollover must not reset a sport's season clock. A failed read leaves it
-  // `{}`, which reseeds every sport and so holds every sport in: tight.
-  if (!budget.loaded) {
+  // `{}`, which reseeds every sport and so holds every sport in: tight — and
+  // is retried next run, with the sentinel write held until then.
+  if (!sentinelLoaded) {
     try {
       const rows = await db.select('api_usage', '*', { match: SEASON_ROW });
       if (rows[0] && rows[0].by_sport && typeof rows[0].by_sport === 'object') {
@@ -693,9 +739,14 @@ async function loadBudget() {
         // here it would be silently dropped at `seasonState = nextState`.
         const { _cycle, ...season } = rows[0].by_sport;
         seasonState = season;
+        const live = cycleState;
         cycleState = readCycleState(_cycle);
+        cycleState = mergeCycleState(cycleState, live);
       }
-    } catch (e) { /* DB optional */ }
+      sentinelLoaded = true;
+    } catch (e) {
+      logger.warn('odds', `season sentinel read failed (${e.message}) — cycle state unknown this run; the sentinel will not be written until a read succeeds`);
+    }
   }
   const m = cycleKey();
   if (budget.loaded && budget.month === m) return;
@@ -741,6 +792,11 @@ async function persistBudget() {
   // reportDegraded latches for its full TTL and goes on repeating an obsolete
   // reason (D73).
   try {
+    // Never written before it has been read: with the stored state unknown,
+    // this write would replace `_cycle` (and every sport's clock) with this
+    // process's defaults. The row is preserved as it stands instead, and the
+    // skip counts as a failed write so a sustained one still announces itself.
+    if (!sentinelLoaded) throw new Error('season sentinel has not been read yet');
     // `_cycle` merged at write, split at read (loadBudget): the season state
     // proper stays per-sport objects, the month row stays numbers-only.
     await db.upsert('api_usage', {
@@ -795,11 +851,21 @@ const hdrNum = (v) => {
 let driftLogged = false;          // once per run (reset in run())
 let planMismatchLogged = false;   // once per process
 let cycleResetPending = false;    // reported by the next run() summary
+let resetDayMismatchLogged = false; // once per process
 
 function startNewCycle(nowIso) {
   const prev = cycleState.start;
   cycleState.start = nowIso;
   cycleState.resets = [...cycleState.resets, nowIso].slice(-3);
+  // The observed reset is the anniversary from here on (cycleFrame); the
+  // override only ever seeded. If the operator's day disagrees, say so once
+  // rather than let a wrong env var sit there looking load-bearing.
+  const seenDay = new Date(nowIso).getUTCDate();
+  const override = oddsApi.cycleResetDay ?? null;
+  if (override != null && override !== seenDay && !resetDayMismatchLogged) {
+    resetDayMismatchLogged = true;
+    logger.warn('odds', `ODDS_CYCLE_RESET_DAY=${override} but the API's reset was observed on day ${seenDay} — the observed day is the anniversary now; the override only seeds a cycle before one is seen. Correct or unset ODDS_CYCLE_RESET_DAY`);
+  }
   budget.month = cycleKey();
   budget.used = 0;
   budget.bySport = {};
@@ -1789,7 +1855,7 @@ async function run() {
   // this run or by a discretionary consumer between runs — is flagged once.
   const frame = cycleFrame(new Date(), cycleState.start, oddsApi.cycleResetDay ?? null);
   const cycleBit = frame.cycleStart
-    ? `cycle d${frame.cycleDay}/${frame.cycleDays} (from ${frame.cycleStart.slice(0, 10)})${frame.overdue ? ', overdue' : ''}`
+    ? `cycle d${frame.cycleDay}/${frame.cycleDays} (from ${frame.cycleStart.slice(0, 10)})${frame.overdue ? ', anniversary assumed — no reset seen' : ''}`
     : 'cycle: unknown';
   const cycleReset = cycleResetPending;
   cycleResetPending = false;

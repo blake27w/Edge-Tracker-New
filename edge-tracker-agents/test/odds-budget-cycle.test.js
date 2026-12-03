@@ -35,9 +35,11 @@ const table = new Map();
 const rowKey = (r) => `${r.provider}|${r.month}`;
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const writes = [];
+let selectFails = 0;                                   // the next N selects throw (a Supabase blip)
 const db = {
   isConnected: () => true,
   select: async (tbl, cols, opts) => {
+    if (selectFails > 0) { selectFails--; throw new Error('fetch failed'); }
     if (tbl !== 'api_usage') return [];
     const r = table.get(rowKey((opts && opts.match) || {}));
     return r ? [clone(r)] : [];
@@ -107,8 +109,8 @@ test('cycleFrame: the override seeds the start, the anniversary clamps, and no s
   assert.equal(o.cycleEnd, '2027-01-02T00:00:00.000Z');
   assert.deepEqual([o.cycleDay, o.cycleDays, o.cycleSource], [2, 31, 'override']);
   assert.ok(Math.abs(o.frac - 1.625 / 31) < 1e-9, `frac ${o.frac}`);
-  // An observed start wins over the override for the START; the override is
-  // the anniversary.
+  // An observed start wins over the override outright: it is the start AND
+  // the anniversary (here both say the 2nd; the disagreeing case is test 8).
   const ob = cycleFrame(dec3, RESET_AT, 2);
   assert.equal(ob.cycleStart, RESET_AT);
   assert.equal(ob.cycleEnd, '2027-01-02T03:11:40.000Z');
@@ -127,10 +129,12 @@ test('cycleFrame: the override seeds the start, the anniversary clamps, and no s
   assert.equal(cycleFrame(dec3, null, 29).cycleSource, 'calendar');
   assert.equal(cycleFrame(dec3, null, 0).cycleSource, 'calendar');
   assert.equal(cycleFrame(dec3, null, '2').cycleSource, 'calendar');
-  // Past the end the fraction clamps at 1 and the frame says so.
+  // Past the end the frame rolls to the most recent anniversary and says it
+  // is assumed — never frozen at frac 1 (see the roll-forward test below).
   const late = cycleFrame(new Date('2027-01-10T00:00:00Z'), RESET_AT, null);
-  assert.equal(late.frac, 1);
+  assert.equal(late.cycleStart, '2027-01-02T03:11:40.000Z');
   assert.equal(late.overdue, true);
+  assert.ok(late.frac < 1);
   // The clamp floor: the first hours of a cycle are 2%, never 0.
   assert.equal(cycleFrame(new Date(RESET_AT), RESET_AT, null).frac, 0.02);
 });
@@ -338,4 +342,125 @@ test('ODDS_CYCLE_RESET_DAY seeds the cycle on deploy day; unset, the calendar fr
   assert.equal(b.month, '2026-12-02', 'the month row is keyed by the seeded start');
   assert.match(r.summary, /· cycle d2\/31 \(from 2026-12-02\) ·/);
   assert.equal(lastWrite('odds-season').by_sport._cycle.start, null, 'seeded is not observed: nothing is stamped until a reset is seen');
+});
+
+// ── 8. Review fixes ────────────────────────────────────────────
+// The sentinel/month rows are reset per test here; each starts a fresh process.
+const resetTable = () => {
+  table.clear(); writes.length = 0; logs.length = 0;
+  table.set('odds-season|state', { provider: 'odds-season', month: 'state', used: 0, budget: 0, by_sport: {} });
+};
+
+test('an observed reset is the anniversary; ODDS_CYCLE_RESET_DAY disagreeing is warned once, not obeyed', async (t) => {
+  resetTable();
+  mock.timers.setTime(Date.parse(RESET_AT));           // Dec 2
+  cfg.oddsApi.cycleResetDay = 3;                       // the operator is off by one
+  t.after(() => { delete cfg.oddsApi.cycleResetDay; });
+  mod = await fresh();
+  hdr = null;
+  await mod.default.run();
+  // Pure: override 3 with a start observed on the 2nd is a 31-day cycle to
+  // Jan 2, not a 1-day cycle to Dec 3.
+  const f = mod.cycleFrame(new Date(DEC3), RESET_AT, 3);
+  assert.equal(f.cycleEnd, '2027-01-02T03:11:40.000Z');
+  assert.equal(f.cycleDays, 31);
+  assert.equal(f.overdue, false);
+  // The seeded frame (no observed start) still comes from the override.
+  assert.equal(mod.getOddsBudget().cycleSource, 'override');
+  assert.equal(mod.getOddsBudget().cycleStart, '2026-11-03T00:00:00.000Z');
+  // Through the agent: the old cycle's last reading, then the jump on Dec 2.
+  spend('NFL', { remaining: '745', last: '3' });
+  spend('NFL', { remaining: '17706', used: '2294', last: '3' });
+  const b = mod.getOddsBudget();
+  assert.equal(b.cycleStart, RESET_AT);
+  assert.equal(b.cycleSource, 'observed');
+  assert.equal(b.cycleEnd, '2027-01-02T03:11:40.000Z', 'the anniversary is the observed day, not the override');
+  assert.deepEqual([b.cycleDay, b.cycleDays], [1, 31]);
+  assert.equal(b.cycleResetDay, 3, 'the override is still published as configured');
+  // Dec 3, 19255 spent would be ×4 — and with the truncated frame frac was 1
+  // and nothing throttled. Here frac is ~2/31 and the governor sees it.
+  mock.timers.setTime(Date.parse(DEC3));
+  assert.ok(mod.cycleFrame(new Date(), b.cycleStart, 3).frac < 0.1);
+  const warns = logs.filter((m) => /ODDS_CYCLE_RESET_DAY=3/.test(m) && /day 2/.test(m));
+  assert.equal(warns.length, 1, `one warn naming the env var and both days: ${JSON.stringify(logs)}`);
+  spend('NFL', { remaining: '745', last: '3' });
+  spend('NFL', { remaining: '17706', last: '3' });      // a second reset in the same process
+  assert.equal(logs.filter((m) => /ODDS_CYCLE_RESET_DAY=3/.test(m)).length, 1, 'once per process');
+});
+
+test('a transient sentinel read failure neither destroys the stored cycle nor flips it loaded', async () => {
+  resetTable();
+  mock.timers.setTime(Date.parse(DEC3));
+  table.get('odds-season|state').by_sport = {
+    NFL: { first: '2026-11-01', last: '2026-12-02', in: true, quiet: 0, obs: '2026-12-02' },
+    _cycle: { start: RESET_AT, lastRemaining: 17706, lastSeenAt: RESET_AT, resets: [RESET_AT] },
+  };
+  mod = await fresh();
+  hdr = null;
+  selectFails = 1;                                     // the boot-time sentinel read throws
+  let r = await mod.default.run();
+  assert.equal(selectFails, 0);
+  assert.equal(mod.getOddsBudget().cycleStart, null, 'unknown this run — never invented');
+  assert.match(r.summary, /· cycle: unknown ·/);
+  assert.equal(lastWrite('odds-season'), undefined, 'the sentinel is NOT written until a read succeeds');
+  assert.equal(table.get('odds-season|state').by_sport._cycle.start, RESET_AT, 'the stored start survives');
+  assert.ok(logs.some((m) => /season sentinel read failed/.test(m)));
+  assert.ok(lastWrite('odds'), 'the month row (the one that matters) is still written');
+  // Next run: the read succeeds and the stored state is what is loaded.
+  r = await mod.default.run();
+  const b = mod.getOddsBudget();
+  assert.equal(b.cycleStart, RESET_AT, 'restored on the retried read');
+  assert.equal(b.lastRemaining, 17706);
+  assert.equal(b.month, '2026-12-02');
+  assert.match(r.summary, /· cycle d2\/31 \(from 2026-12-02\) ·/);
+  const s = lastWrite('odds-season');
+  assert.equal(s.by_sport._cycle.start, RESET_AT, 'and written back intact');
+  assert.equal(s.by_sport.NFL.first, '2026-11-01', 'the season clock survives too');
+  // A later header seen while the read was failing is not lost to the merge.
+  mod = await fresh();
+  selectFails = 1;
+  await mod.default.run();
+  spend('NFL', { remaining: '17000', last: '3' });     // seen on defaults, Dec 3
+  await mod.default.run();
+  assert.equal(mod.getOddsBudget().cycleStart, RESET_AT);
+  assert.equal(mod.getOddsBudget().lastRemaining, 17000, 'the live header (newer) wins over the stored one');
+});
+
+test('a missed reset rolls the frame to the most recent anniversary instead of freezing overdue', async () => {
+  resetTable();
+  const { cycleFrame } = mod;
+  const NOV2 = '2026-11-02T03:11:40.000Z';
+  const DEC5 = '2026-12-05T12:00:00.000Z';
+  // Pure: start Nov 2, now Dec 5, no reset observed → the frame is Dec 2 → Jan 2.
+  const f = cycleFrame(new Date(DEC5), NOV2, null);
+  assert.equal(f.cycleStart, '2026-12-02T03:11:40.000Z');
+  assert.equal(f.cycleEnd, '2027-01-02T03:11:40.000Z');
+  assert.deepEqual([f.cycleDay, f.cycleDays], [4, 31]);
+  assert.equal(f.overdue, true, 'the frame is assumed, and says so');
+  assert.ok(Math.abs(f.frac - (3 + (12 - 3.194444) / 24) / 31) < 1e-6, `frac ${f.frac}`);
+  // Several anniversaries missed: still the most recent one, and clamped.
+  const g = cycleFrame(new Date('2027-03-01T00:00:00Z'), '2026-11-30T05:00:00.000Z', null);
+  assert.equal(g.cycleStart, '2027-02-28T05:00:00.000Z');
+  assert.equal(g.cycleEnd, '2027-03-30T05:00:00.000Z');
+  // Through the agent: the sentinel says Nov 2, the clock says Dec 5, and no
+  // header has shown a jump (the November cycle spent under 10%).
+  mock.timers.setTime(Date.parse(DEC5));
+  table.get('odds-season|state').by_sport._cycle = { start: NOV2, lastRemaining: 18500, lastSeenAt: '2026-12-01T00:00:00.000Z', resets: [NOV2] };
+  table.set('odds|2026-11-02', { provider: 'odds', month: '2026-11-02', used: 1500, budget: BUDGET, by_sport: { NFL: 1500 } });
+  mod = await fresh();
+  hdr = null;
+  const r = await mod.default.run();
+  const b = mod.getOddsBudget();
+  assert.equal(b.cycleStart, '2026-12-02T03:11:40.000Z');
+  assert.deepEqual([b.cycleDay, b.cycleDays], [4, 31]);
+  assert.equal(b.month, '2026-12-02', 'a new row key — the November row is left alone');
+  assert.equal(table.get('odds|2026-11-02').used, 1500);
+  assert.deepEqual(b.bySport, { NFL: 3, NBA: 3 }, 'per-sport counters start over with the rolled frame: this run\'s spend only, not November\'s 1500');
+  assert.match(r.summary, /· cycle d4\/31 \(from 2026-12-02\), anniversary assumed — no reset seen ·/);
+  assert.equal(lastWrite('odds-season').by_sport._cycle.start, NOV2, 'the OBSERVED start is not rewritten: the roll is derived, a reset is observed');
+  // When the API's reset finally shows as a jump, the observed start takes over.
+  spend('NFL', { remaining: '745', last: '3' });
+  spend('NFL', { remaining: '19000', last: '3' });
+  assert.equal(mod.getOddsBudget().cycleStart, DEC5);
+  assert.equal(mod.getOddsBudget().cycleEnd, '2027-01-05T12:00:00.000Z');
 });
