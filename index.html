@@ -7366,13 +7366,13 @@ function renderSigBudget(){
   head+=sigTile('governor',b.discretionaryActive==null?'—':closed?'CLOSED':'OPEN',b.discretionaryActive==null?'dim':closed?'bad':'good');
   head+='</div>';
   head+=sigBar(pct,barCls+' full');
-  head+='<div class="sh-cap" style="display:flex;justify-content:space-between;gap:8px"><span>'+used+' / '+cap+' credits · '+pct+'%</span><span>day '+sigNum(b.dayOfMonth)+' of '+sigNum(b.daysInMonth)+' · '+esc(b.month||'')+'</span></div>';
+  head+='<div class="sh-cap" style="display:flex;justify-content:space-between;gap:8px"><span>'+used+' / '+cap+' credits · '+pct+'%</span><span>day '+sigNum(b.cycleDay||b.dayOfMonth)+' of '+sigNum(b.cycleDays||b.daysInMonth)+' · '+esc(b.cycleStart?'cycle from '+b.cycleStart.slice(0,10):(b.month||''))+'</span></div>';
   head+='<div class="sh-cap">pace '+sigNum(b.paceRatio,'×')+' · projected '+sigNum(b.projectedMonthly)+(over?' ⚠':'')+' · reserve floor '+sigNum(b.reserve)+' · '+sigNum(b.remaining)+' left</div>';
   head+='<div class="sh-gov" style="color:'+gcol+'">'+gtxt+'</div>';
   // Projected pace, NOT a history: no per-day credit series is kept anywhere,
   // so both lines are straight by construction and what they show is the slope
   // difference — the paceRatio above, drawn.
-  var d=b.dayOfMonth||0,dim=b.daysInMonth||0;
+  var d=b.cycleDay||b.dayOfMonth||0,dim=b.cycleDays||b.daysInMonth||0;
   if(d>0&&dim>0&&cap>0){
     head+='<div class="sh-sparkhd"><span style="color:'+barHex+'">'+used+' · d'+d+'</span><span>'+cap+'</span></div>';
     head+=sigSpark([
@@ -7745,7 +7745,7 @@ function renderCostWidget(b){
   // Credits bar
   h+='<div style="margin-top:12px;display:flex;justify-content:space-between;font-size:9px;color:var(--dim)"><span>ODDS API CREDITS · '+esc((b.tier||'free').toUpperCase())+'</span><span>'+(b.used||0)+' / '+b.budget+' ('+pct+'%)</span></div>';
   h+='<div style="height:7px;background:rgba(255,255,255,.06);border-radius:4px;margin-top:4px;overflow:hidden"><div style="height:100%;width:'+pct+'%;background:'+barCol+';border-radius:4px"></div></div>';
-  h+='<div style="display:flex;justify-content:space-between;font-size:9px;margin-top:5px"><span style="color:var(--muted)">'+(b.perDay||0)+'/day · day '+b.dayOfMonth+' of '+b.daysInMonth+'</span><span style="color:'+(over?'var(--wine)':'var(--muted)')+'">projected '+b.projectedMonthly+'/mo'+(over?' ⚠':'')+'</span></div>';
+  h+='<div style="display:flex;justify-content:space-between;font-size:9px;margin-top:5px"><span style="color:var(--muted)">'+(b.perDay||0)+'/day · day '+(b.cycleDay||b.dayOfMonth)+' of '+(b.cycleDays||b.daysInMonth)+'</span><span style="color:'+(over?'var(--wine)':'var(--muted)')+'">projected '+b.projectedMonthly+'/mo'+(over?' ⚠':'')+'</span></div>';
   if(over)h+='<div style="font-size:8px;color:var(--wine);margin-top:3px;font-style:italic">On pace to exceed the free tier — sports auto-throttle as caps are hit (no overage charge).</div>';
 
   // Burn-rate / pace — are we spending faster than the month is elapsing?
