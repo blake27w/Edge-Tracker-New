@@ -23,9 +23,11 @@
 // already went, a rejected row must not re-send it. The DB dedupe is a
 // separate set, which is the point of the change.
 //
-// The pre-read is bounded to the slate (`in.game_id`) with NO status filter
-// (a graded row on a game still on the slate suppresses a rebuild too); when it
-// throws, the run still writes (memory-only dedupe, warned once). A read that
+// The pre-read is bounded to the slate (`in.game_id`) and to status
+// pending|win|loss|push (a graded row on a game still on the slate suppresses
+// a rebuild too; an `expired` row never does — a rescheduled game carries one
+// beside a legitimately fresh play); when it throws, the run still writes
+// (memory-only dedupe, warned once). A read that
 // comes back with exactly PREREAD_LIMIT rows (PostgREST's max-rows clamp)
 // warns once per process and still writes. And public-fade dedupes within a
 // batch: two identical splits rows build one monitor_scores row.
@@ -191,11 +193,12 @@ test('the notification dedupe is separate: one alert across the three signal run
   assert.equal(sig[0].data.newAlerts, 1); assert.equal(sig[1].data.newAlerts, 0); assert.equal(sig[2].data.newAlerts, 0);
 });
 
-test('the pre-read is bounded to the slate and carries no status filter', () => {
+test('the pre-read is bounded to the slate and to pending|win|loss|push', () => {
   const ms = selects.filter((s) => s.table === 'monitor_scores');
   assert.ok(ms.length >= 2, 'both agents read before their first write');
   for (const s of ms) {
-    assert.equal(s.opts.match?.status, undefined, 'a graded row on a slate game must seed the set too — no status filter');
+    assert.equal(s.opts.match?.status, undefined, 'a graded row on a slate game must seed the set too — no pending-only filter');
+    assert.deepEqual(s.opts.in.status, ['pending', 'win', 'loss', 'push'], 'graded rows seed; an expired row on a rescheduled game must not');
     assert.deepEqual(s.opts.in.game_id, [GAME_ID], 'the read is keyed to the slate ids, not the whole table');
     assert.equal(s.opts.limit, 1000, 'the limit is PostgREST\'s default max-rows: anything above it is clamped silently');
   }
@@ -336,6 +339,8 @@ test('signal-engine and public-fade on the SAME key are separate sets: both land
 const GAME_ID6 = 'g-nba-6', HOME6 = 'Milwaukee Bucks', AWAY6 = 'Chicago Bulls';
 const GAME_ID7 = 'g-nba-7', HOME7 = 'New York Knicks', AWAY7 = 'Brooklyn Nets';
 const GAME_ID8 = 'g-nba-8', HOME8 = 'Memphis Grizzlies', AWAY8 = 'New Orleans Pelicans';
+const GAME_ID9 = 'g-nba-9', HOME9 = 'Denver Nuggets', AWAY9 = 'Utah Jazz';
+const GAME_ID10 = 'g-nba-10', HOME10 = 'Atlanta Hawks', AWAY10 = 'Orlando Magic';
 
 test('public-fade dedupes within a batch: two identical splits rows build ONE monitor_scores row', async () => {
   const g6 = mkGame(GAME_ID6, HOME6, AWAY6);
@@ -352,7 +357,7 @@ test('public-fade dedupes within a batch: two identical splits rows build ONE mo
   assert.equal(landed.filter((r) => keyOf(r) === `${GAME_ID6}|ml|${AWAY6}`).length, 1, 'the table holds one fade row for the key');
 });
 
-test('a GRADED row on a game still on the slate suppresses a rebuild: the seed carries no status filter', async () => {
+test('a GRADED row on a game still on the slate suppresses a rebuild: the seed is not pending-only', async () => {
   slate.push(mkGame(GAME_ID7, HOME7, AWAY7));
   // A previous process landed both rows and grading has already settled them;
   // the game is still inside the slate window (a restart in that gap).
@@ -368,6 +373,35 @@ test('a GRADED row on a game still on the slate suppresses a rebuild: the seed c
   for (const [name, r] of [['signal-engine', s], ['public-fade', f]]) {
     assert.equal(r.data.written, 0, name); assert.equal(r.data.lost, 0, name); assert.equal(r.blocked, undefined, name);
   }
+});
+
+test('an EXPIRED row does not suppress a fresh play on a rescheduled game; a win row still does', async () => {
+  // Game 9 was postponed: grading expired its old rows after EXPIRE_DAYS, and
+  // now the same game_id is back on the slate with a fresh qualifying play and
+  // fade. Game 10 is the control — a finished game still inside the slate
+  // window, its rows graded. The select mock honours `in.status`, so what the
+  // seed sees is exactly what PostgREST would show it.
+  slate.push(mkGame(GAME_ID9, HOME9, AWAY9), mkGame(GAME_ID10, HOME10, AWAY10));
+  foreign.push(
+    { game_id: GAME_ID9, market: 'ml', side: HOME9, tier: '1.5u', status: 'expired' },
+    { game_id: GAME_ID9, market: 'ml', side: AWAY9, tier: 'FADE (obs)', status: 'expired' },
+    { game_id: GAME_ID10, market: 'ml', side: HOME10, tier: '1.5u', status: 'win' },
+    { game_id: GAME_ID10, market: 'ml', side: AWAY10, tier: 'FADE (obs)', status: 'win' },
+  );
+  const before = msInserts().length;
+  const s = await signal.run();
+  const f = await fade.run();
+  const ms = msInserts().slice(before);
+  assert.equal(ms.length, 2, 'one insert per agent — the rescheduled game is rebuilt');
+  assert.deepEqual(ms[0].rows.map(keyOf), [`${GAME_ID9}|ml|${HOME9}`], 'signal-engine wrote the rescheduled game only; the won game stayed suppressed');
+  assert.deepEqual(ms[1].rows.map(keyOf), [`${GAME_ID9}|ml|${AWAY9}`], 'public-fade wrote the rescheduled game only; the won game stayed suppressed');
+  for (const [name, r] of [['signal-engine', s], ['public-fade', f]]) {
+    assert.equal(r.data.written, 1, name); assert.equal(r.data.lost, 0, name);
+    assert.equal(r.data.retried, 0, `${name}: a first attempt, not a self-heal`);
+    assert.equal(r.blocked, undefined, name);
+  }
+  assert.equal(landed.filter((r) => r.game_id === GAME_ID9).length, 2, 'the table now holds a fresh pending play and fade beside the expired rows');
+  assert.equal(landed.filter((r) => r.game_id === GAME_ID10).length, 0, 'nothing new for the finished game');
 });
 
 test('a pre-read answered with exactly the limit warns once per process and still writes', async () => {

@@ -309,9 +309,11 @@ async function run() {
   // time, so keying the write on it meant a rejected batch left the keys set
   // and the rows gone, and the next run reported `written 0, lost 0` as if
   // nothing was owed (the D108 gap). `persisted` is marked only after the
-  // insert returns, and is seeded from the DB's rows for this slate (any
-  // status — a graded row on a game still on the slate must suppress a rebuild
-  // too) so a restart does not re-write every current play.
+  // insert returns, and is seeded from the DB's rows for this slate (pending
+  // and graded — a graded row on a game still on the slate must suppress a
+  // rebuild too; NOT `expired`, which a rescheduled game carries beside a
+  // legitimately fresh play, see grading's keeper note) so a restart does not
+  // re-write every current play.
   // `newAlerts.length` is what was BUILT; `written` is what LANDED. PostgREST
   // applies the batch as one statement, so one rejected row loses the whole
   // run — and `catch { warn }` under a summary that still read "N new" is why
@@ -327,7 +329,7 @@ async function run() {
     // its limits; chunk at 200 ids if the slate ever grows.
     try {
       const slateIds = [...new Set(games.map((g) => g.game_id))];
-      const ex = await db.select('monitor_scores', 'game_id,market,side', { in: { game_id: slateIds }, limit: PREREAD_LIMIT });
+      const ex = await db.select('monitor_scores', 'game_id,market,side', { in: { game_id: slateIds, status: ['pending', 'win', 'loss', 'push'] }, limit: PREREAD_LIMIT });
       for (const r of ex) pendingKeys.add(`${r.game_id}|${r.market}|${r.side}`);
       if (ex.length >= PREREAD_LIMIT && !prereadCapWarned) { prereadCapWarned = true; logger.warn('signal', PREREAD_CAPPED); }
     } catch (e) {

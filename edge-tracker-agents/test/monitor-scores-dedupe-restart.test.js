@@ -7,9 +7,10 @@
 // table but only to filter the write — the read never fed the set, and a
 // throwing read fell through to memory-only silently. Now both seed their
 // "landed" set from the rows the DB already holds for the slate (bounded
-// `in.game_id`, ANY status — a row graded while the game is still on the
-// 6h slate must suppress a rebuild too; the fade read keyed to its own tier),
-// so the first run after a restart owes nothing and says so.
+// `in.game_id`, status pending|win|loss|push — a row graded while the game is
+// still on the 6h slate must suppress a rebuild too, but an `expired` row must
+// not: a rescheduled game carries one beside a fresh play; the fade read keyed
+// to its own tier), so the first run after a restart owes nothing and says so.
 //
 // A separate file on purpose: fresh module state IS the restart. The sibling
 // after-landing test runs the same agents from an empty table.
@@ -138,7 +139,8 @@ test('the seed reads are bounded to the slate and each agent reads its own rows'
   const ms = selects.filter((s) => s.table === 'monitor_scores');
   assert.equal(ms.length, 2, 'one read per agent');
   for (const s of ms) {
-    assert.equal(s.opts.match?.status, undefined, 'no status filter — the graded play row above must still seed the set');
+    assert.equal(s.opts.match?.status, undefined, 'no pending-only filter — the graded play row above must still seed the set');
+    assert.deepEqual(s.opts.in.status, ['pending', 'win', 'loss', 'push'], 'graded rows seed; expired ones never do');
     assert.deepEqual(s.opts.in.game_id, [GAME_ID]);
   }
   assert.equal(ms.filter((s) => s.opts.match?.tier === 'FADE (obs)').length, 1, 'public-fade seeds from fade rows only');
@@ -166,6 +168,7 @@ test('a game that leaves the slate is not rebuilt, and the read names only the g
   for (const r of reads) {
     assert.deepEqual(r.opts.in.game_id, [GAME_ID2], 'the read is bounded to the CURRENT slate, not every game ever seen');
     assert.equal(r.opts.match?.status, undefined);
+    assert.deepEqual(r.opts.in.status, ['pending', 'win', 'loss', 'push']);
     assert.equal(r.opts.limit, 1000, 'PostgREST\'s default max-rows; a larger limit is clamped silently');
   }
   for (const [name, res] of [['signal-engine', s], ['public-fade', f]]) {

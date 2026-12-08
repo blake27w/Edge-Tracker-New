@@ -141,15 +141,17 @@ async function run() {
     });
   }
   // Rows the DB already holds for this slate are landed by definition: seed
-  // the set from them so a restart is idempotent without a unique index. No
-  // status filter — a graded row on a game still on the slate must suppress a
-  // rebuild too. Bounded to the slate and keyed on the fade tier so only fade
-  // rows seed it.
+  // the set from them so a restart is idempotent without a unique index.
+  // Pending and graded rows seed it — a graded row on a game still on the
+  // slate must suppress a rebuild too — but never `expired`: a rescheduled
+  // game carries an expired old row beside a legitimately fresh fade (see
+  // grading's keeper note). Bounded to the slate and keyed on the fade tier so
+  // only fade rows seed it.
   const pendingKeys = new Set();
   if (gradeable.length) {
     try {
       const slateIds = [...new Set(games.map((g) => g.game_id))];
-      const ex = await db.select('monitor_scores', 'game_id,market,side', { match: { tier: 'FADE (obs)' }, in: { game_id: slateIds }, limit: PREREAD_LIMIT });
+      const ex = await db.select('monitor_scores', 'game_id,market,side', { match: { tier: 'FADE (obs)' }, in: { game_id: slateIds, status: ['pending', 'win', 'loss', 'push'] }, limit: PREREAD_LIMIT });
       for (const r of ex) pendingKeys.add(`${r.game_id}|${r.market}|${r.side}`);
       if (ex.length >= PREREAD_LIMIT && !prereadCapWarned) { prereadCapWarned = true; logger.warn('public-fade', PREREAD_CAPPED); }
     } catch (e) {

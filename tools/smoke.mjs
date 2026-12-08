@@ -1452,9 +1452,9 @@ for (const [name, src, set] of [['signal-engine', sigSrc, 'persisted'], ['public
   ok(`${name} records a dedupe key only after its monitor_scores row landed`,
     ins > 0 && add > ins,
     `the first \`${set}.add(\` must come after the insert — a key added while building the row is a row the next run will never re-attempt`);
-  ok(`${name} seeds its landed set from the slate's rows, any status`,
-    /in: \{ game_id: slateIds \}, limit: PREREAD_LIMIT/.test(code) && !/match: \{ status: 'pending'/.test(code),
-    'the sets live in process memory; without the bounded pre-read a restart re-writes every current row — and a status filter hides a graded row on a game still on the slate, so a restart in that window rebuilds it');
+  ok(`${name} seeds its landed set from the slate's pending and graded rows, never expired ones`,
+    /in: \{ game_id: slateIds, status: \['pending', 'win', 'loss', 'push'\] \}, limit: PREREAD_LIMIT/.test(code) && !/match: \{ status: 'pending'/.test(code),
+    'the sets live in process memory; without the bounded pre-read a restart re-writes every current row; a pending-only filter hides a graded row on a game still on the slate, so a restart in that window rebuilds it; and an expired row must not seed — a rescheduled game carries one beside a legitimately fresh play (grading keeper note)');
 }
 ok('public-fade seeds from fade rows only',
   /match: \{ tier: 'FADE \(obs\)' \}/.test(codeOnly(fadeSrc)),
