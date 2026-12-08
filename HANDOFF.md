@@ -1,14 +1,14 @@
 # Edge Tracker — Session Handoff
 
-Last updated: 2026-12-03 — **one PR open: `fix/odds-cycle-budget` — the odds budget follows the Odds API billing cycle; the `Math.max()` pull-up that read 19,255 used against 17,706 remaining is gone.** 501 tests / 343 smoke, zero failures. `main` is at `b1e15ff` (unchanged since 2026-11-09). **Two actions are still Blake's and have been since November: the DDL paste and Anthropic credits.** A third is new: `ODDS_CYCLE_RESET_DAY` on Railway.
+Last updated: 2026-12-08 — **one PR open: `fix/dedupe-before-insert` — `signal-engine`/`public-fade` record the `monitor_scores` dedupe key only after the row lands, seed from the slate on boot, and the PWA prints the budget day cycle-first.** 525 tests / 350 smoke, zero failures. `main` is at `292942f` (#154, the cycle-budget fix, merged and live 2026-12-03). **Three actions are Blake's; none has moved since Dec 3: `ODDS_CYCLE_RESET_DAY`, the DDL paste, Anthropic credits.**
 
 ## DO THIS, IN THIS ORDER
 
-1. **Merge the PR** (`fix/odds-cycle-budget` → `main`). Railway redeploys; GitHub Pages rebuilds the Budget panel.
-2. **Set `ODDS_CYCLE_RESET_DAY` on Railway** = the day of month your Odds API subscription renews (Odds API dashboard → subscription/usage; it is the day `x-requests-remaining` jumps back to 20,000 — it jumped on 2026-12-02, so very likely `2`). Valid 1–28. Without it the service paces by calendar until the next observed reset (~Jan 2) and `/budget.cycleSource` reads `calendar`.
-3. **Run the DDL paste** (below). `nfl-line-move` has been blocked **1,112 consecutive runs since 2026-11-10**; `sharp` is blind on its history read; `nfl_line_moves` inserts fail on the missing `close_ml` column; Claude cost never persists (`persist_error: invalid input syntax for type integer: "2.8275"`).
-4. **Buy Anthropic credits.** `public-splits` is failing `400 … Your credit balance is too low`. Until then the Splits tab shows lines with `—` percentages and the real reason.
-5. **Decide December's odds budget.** See *The burn is real* below — the PR does not solve this.
+1. **Merge the PR** (`fix/dedupe-before-insert` → `main`).
+2. **Set `ODDS_CYCLE_RESET_DAY` on Railway** = the Odds API renewal day (`x-requests-remaining` jumped back to 20,000 on 2026-12-02 → almost certainly `2`). Valid 1–28. Until set, `/budget.cycleSource` reads `calendar` and the governor paces against the calendar month.
+3. **Run the DDL paste** (below). `nfl-line-move|blocked` and `sharp|blocked` are the only degraded keys and both are this paste.
+4. **Buy Anthropic credits.** `public-splits` reads `skipped — no Claude`; `public-fade` therefore has nothing to fade; the Splits tab shows `—`.
+5. **December's odds budget is on course to run out ~Dec 19.** See *The burn*.
 
 ## OWED — Blake, Supabase SQL editor, one paste (unchanged since 2026-11-08)
 
@@ -33,38 +33,38 @@ alter table api_usage alter column budget type numeric;
 
 The `update` placeholder does not cast, so an unedited paste fails loudly and rolls the block back. No restart needed.
 
-## What this session shipped (PR `fix/odds-cycle-budget`, D113 + D114)
+## What this session shipped (PR `fix/dedupe-before-insert`, D115)
 
-**The bug.** `recordSpend()` did `budget.used = Math.max(budget.used, x-requests-used)`. Our `used` was per calendar month; the Odds API's headers count over its own billing cycle (anniversary ~the 2nd). On Dec 1 our reset-to-0 counter was pulled up to the old cycle's 19,255; on Dec 2 the API reset and `remaining` jumped to 17,706, but the monotonic `used` could never come down and was persisted in `api_usage`. `/budget` read `used 19255 / remaining 17706` on a 20,000 budget. The same pull-up most likely inflated the early-November figures that D86–D88 were built on.
+**Item A — dedupe after landing (D108 follow-up).** Both agents keyed `monitor_scores` rows by `game_id|market|side` in a memory-only set and added the key at BUILD time. A rejected batch (live for weeks: the integer `price` column) therefore left rows that were never rebuilt, and a restart emptied the set so landed rows were rebuilt as duplicates. Now: the key is added only after `db.insert` returns (`persisted` set in signal-engine, separate from `alerted` so a play still notifies exactly once; `fadePersisted` in public-fade); on each run a bounded pre-read of the slate's existing rows (`in: { game_id: slateIds, status: ['pending','win','loss','push'] }`, fade additionally `tier: 'FADE (obs)'`, limit 1000) seeds the set so a restart cannot duplicate. `expired` is excluded on purpose — a rescheduled game may carry an expired old row and a fresh qualifying play (grading/index.js:405). A pre-read that throws warns once and does not block the write (duplicates over loss, both logged). A pre-read returning ≥1000 rows warns once that dedupe coverage may be incomplete (PostgREST default `max-rows`). D108 reporting (`written`/`lost`/`BLOCKED_WRITE`) is byte-identical. `monitor_scores` has no unique constraint, so upsert was not an option and no DDL was added.
 
-**The fix.** `x-requests-remaining` is the single truth: `used = budget − remaining` whenever a header is present (`source: 'header'`), the local increment only between headers (`source: 'local'`). A header `remaining` jump > 10% of budget is a cycle reset: `cycleStart` stamped, `bySport` zeroed, the `api_usage` row re-keyed to the cycle start `YYYY-MM-DD`. Cycle state rides the season sentinel row's `by_sport` under a reserved `_cycle` key — no DDL. The governor paces against the cycle frame (`cycleFrame`), which derives the anniversary from an observed start's own UTC day, rolls forward through missed anniversaries, and is seeded by `ODDS_CYCLE_RESET_DAY` only when nothing has been observed. The sentinel must be read once before `_cycle` is written (a failed boot read no longer wipes the stored start). `/budget` gained `cycleStart, cycleEnd, cycleDay, cycleDays, cycleResetDay, cycleSource, source, lastRemaining, lastHeaderAt`; the PWA Budget panel shows the cycle. `daysInMonth` is now computed in UTC at both sites. `paceRatio > 1` is still not an alarm (D87).
+**Item B — cosmetics.** `cycleDayLabel()` in the PWA: the Signal strip and the cost-widget footer read `cycleDay/cycleDays/cycleStart` when the cycle is known and fall back to the calendar wording when not; old cached payloads never render `null`. `tools/smoke.mjs`'s duplicate §16 is renumbered (now §17–§20).
 
-**Review:** one confirmed finding (override vs observed-start truncation) and two record-integrity items (missed-reset freeze, sentinel overwrite) fixed in `cb1127f`; round 2 clean. Tester added four tests (remaining `'0'`, interleaved consumers around a reset, 422 path, integer `used` under fractional headers); suite stable ×3 and under east-of-UTC time zones.
+**Review:** round 1 found one CONFIRMED regression — removing the build-time add also removed public-fade's only in-batch dedupe, so two identical splits rows (ordinary Claude output) landed twice — fixed with a per-run `seen` set; plus two hardenings (pre-read limit/clamp warn, status filter). Round 2 found the `expired` suppression gap on rescheduled games; fixed. Tester added 12 tests (read recovery, null-data insert, same-key cross-talk between the two agents, slate change, seed fold, `cycleDayLabel` in a vm against seven payload shapes).
 
-## The burn is real
+## The burn
 
-With `used` corrected the Dec 3 picture is still hot: ~2,294 credits in ~1.5 cycle-days (`line_snapshots.today` 118,720), 11.5% of the quota at ~5% of the cycle. The ×4 throttle was a true reading, not only the stale counter. `bySport` since the reset: NCAAB 870, NBA 724, NHL 536, NFL 186. The cadence tiers (`ODDS_STRIKE_MIN=8 / NEAR=15 / MID=45`) and the post-tip tail (#149) are live, so the remaining levers are the ones named in November: **Odds API tier upgrade**, or **`ODDS_SKIP_SPORTS=NCAAB`** (the largest spender and the least actionable slate). Read `/budget` daily for a week after the merge — with the cycle known, `perDay` and `pctUsed` finally mean what they say.
+`/budget` 2026-12-08 17:18 UTC: **used 8,864 / remaining 11,136**, `source: header`, `pctUsed 44.3` at ~22% of the calendar month (cycle unknown — the override is unset). Throttle ×4 has been continuous and the pace is still ~1,480/day → **exhaustion around Dec 19**, then ~13 days with core ingestion stopped. `bySport` this cycle: NCAAB and NBA lead. Levers, unchanged since November and now urgent: **Odds API tier upgrade** or **`ODDS_SKIP_SPORTS=NCAAB`** on Railway (no deploy needed; config is read live).
 
-## Live state at close (2026-12-03 04:20 UTC)
+## Live state at close (2026-12-08 17:18 UTC)
 
-- 54 agents up, `model = claude-haiku-4-5`, Claude calls failing on credits (`cost 2.83` this month before they ran out).
-- Degraded keys: `nfl-line-move|blocked` (1,112), `sharp|blocked` (627 since Dec 1), `write|nfl_line_moves` (25). All three are the DDL.
-- `book-move` is alive: `40 scored moves · 10 books`. `grading`: `graded 0 · 3 queued, 3 no final` (truthful — no finals yet). `clv`: `0 records (4 in-play, 27 untracked market)`.
-- `line_snapshots` total ≈ 9.17M, `line_movements` ≈ 774k.
+- 54 agents up. Degraded: `nfl-line-move|blocked` (264 since its last re-latch), `sharp|blocked` (1,577). Both are the DDL.
+- `public-splits`: `skipped — no Claude` (credits). `signal`: `0 qualifying plays from 55 games`. `grading`: `no completed plays to grade`.
+- #154 is doing its job: `used + remaining = 20,000`, `source: header`.
 
 ## Manual check after merge (2 minutes)
 
-1. `curl -s https://edge-tracker-new-production.up.railway.app/budget | jq '{used,remaining,source,cycleSource,cycleStart,cycleDay,cycleDays}'` → `used + remaining == 20000`, `source: "header"` after the first odds run; `cycleSource: "override"` once `ODDS_CYCLE_RESET_DAY` is set, else `"calendar"` with `cycleStart: null`.
-2. `curl -s …/health | jq '.agents[] | select(.name=="odds") | .lastResult'` → `credits N/20000 (R left, header) · cycle dX/31 (from 2026-12-02)` or `cycle: unknown`; no `(throttle ×4)` unless `pctUsed` really leads the cycle fraction.
-3. Phone → Budget panel: shows "day X of 31 · cycle from …" instead of the calendar day.
+1. `curl -s https://edge-tracker-new-production.up.railway.app/health | jq '.agents[] | select(.name=="signal" or .name=="public-fade") | {name,lastResult,error}'` → summaries unchanged in shape (`N qualifying plays (M new, K written)`); no `blocked`.
+2. Phone → Signal strip: reads `day X of 31 · cycle from …` once `ODDS_CYCLE_RESET_DAY` is set; `day X/31` (calendar) until then. Cost widget footer likewise. Never `null`.
+3. After the DDL paste lands and the first qualifying play writes: `select game_id, market, side, count(*) from monitor_scores where created_at > now() - interval '1 day' group by 1,2,3 having count(*) > 1` → zero rows.
 
 ## Follow-ups (none blocking)
 
-1. Spend recorded while the sentinel read is failing (and no override is set) lands in the calendar-keyed row and is orphaned when the read succeeds — attribution only, `used` is header-derived (round-2 review).
-2. `cycleFrame` at the exact millisecond `now === cycleEnd` reports day N+1/N for one instant (`>` vs `>=`); cosmetic.
-3. The Signal strip (`index.html` ~7030) and the cost footer (~7772) still print calendar `day/daysInMonth` next to the cycle-based Budget panel; cosmetic.
-4. `signal-engine`/`public-fade` dedupe-before-insert (D108); tennis snapshot writes unchunked (D99); smoke DDL regex gaps and three channels still saying "run scripts/schema.sql" (#148 review); `nfl.live` 4h vs 3.5h tail (D107); steam probe pinned to the soonest game (D94); per-book splits sourcing is a ToS/cost decision (D101); **watchdog alerts still reach zero recipients**; `smoke.mjs` has two §16s (cosmetic).
+1. Signal-engine's seed is untiered, so a fade row that lands FIRST on a shared `game|market|side` masks the signal play (pre-existing; orchestrator order is signal → fade so it does not occur in practice; D115 "left alone").
+2. Spend recorded while the sentinel read is failing (no override set) lands in the calendar-keyed `api_usage` row and is orphaned when the read succeeds — attribution only (#154 round-2).
+3. `cycleFrame` at the exact ms `now === cycleEnd` reports day N+1/N for one instant; cosmetic.
+4. Watchdog alerts reach zero recipients — **configuration, not code**: set `ALERT_EMAILS` + `SMTP_HOST/SMTP_USER/SMTP_PASS` (or `ALERT_NUMBERS` + the three `TWILIO_*`) on Railway. One code gap behind it: a `subscribers` row cannot deliver email unless `ALERT_EMAILS` is also set (`utils/index.js` mailer gate). Alternative that needs no credentials: an Alerts tab in the PWA reading `degraded` + `alert_log`.
+5. tennis snapshot writes unchunked (D99); smoke DDL regex gaps and three channels still saying "run scripts/schema.sql" (#148 review); `nfl.live` 4h vs 3.5h tail (D107); steam probe pinned to the soonest game (D94); per-book splits sourcing is a ToS/cost decision (D101).
 
 ## House rules (unchanged, reinforced)
 
-`Number('')`/`Number(null)`/`Number('  ')` are a finite `0` — type-check before coercing (`hdrNum`, `intEnv`). "Nothing happened" and "I cannot see it" must never look the same. A `blocked` reason is a constant literal (D80). Zero expected failures (D82). Read live config from the running service, not the repo (D92). Integer columns never receive medians, lines, ratios or dollar costs. The frontend is GitHub Pages, not Vercel (D100). Append-only `DECISIONS.md` conflicts are resolved by keeping every entry. **New: a counter reconciled from an external header must follow the header's own period, never a `max()` against a local period.**
+`Number('')`/`Number(null)`/`Number('  ')` are a finite `0` — type-check before coercing (`hdrNum`, `intEnv`). "Nothing happened" and "I cannot see it" must never look the same. A `blocked` reason is a constant literal (D80). Zero expected failures (D82). Read live config from the running service, not the repo (D92). Integer columns never receive medians, lines, ratios or dollar costs. The frontend is GitHub Pages, not Vercel (D100). Append-only `DECISIONS.md` conflicts are resolved by keeping every entry. A counter reconciled from an external header follows the header's own period (D113). **New: a dedupe key is recorded when the row LANDS, never when it is built; and the seed that protects a restart must exclude states a legitimate new row can coexist with.**

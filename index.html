@@ -7027,7 +7027,8 @@ function renderSignalContent(){
   h+='<span class="sh-brand">📡 Signal</span>';
   h+='<span><i class="sh-dot'+dot+'"></i><span class="sh-lnk" onclick="agentSetApiUrl()">backend</span> <b'+(hsrc.ok===false?' class="off"':'')+'>'+link+'</b></span>';
   h+='<span>'+(state.agentsLastLoad?('updated <b>'+esc(agentAgo(state.agentsLastLoad))+'</b>'):(state.agentsCachedAt?'refreshing…':'loading…'))+'</span>';
-  h+='<span class="right">'+(bd.dayOfMonth!=null&&bd.daysInMonth!=null?'<span>day <b>'+esc(String(bd.dayOfMonth))+'</b>/'+esc(String(bd.daysInMonth))+'</span>':'')+'<span class="sh-lnk" onclick="loadAgentsData()">refresh</span></span>';
+  var l=cycleDayLabel(bd);
+  h+='<span class="right">'+(l?'<span>'+(l.cycle?'cycle day ':'day ')+'<b>'+esc(String(l.day))+'</b>/'+esc(String(l.days))+'</span>':'')+'<span class="sh-lnk" onclick="loadAgentsData()">refresh</span></span>';
   h+='</div>';
   var v=state.sigView||'health';
   var cs=sigChipStatus();
@@ -7108,6 +7109,13 @@ function sigDur(ts){return agentAgo(ts).replace(/ ago$/,'');}
 // Never 0 for a null, and never a coercion. A missing number and a zero are
 // different claims; keeping them apart is this screen's whole job.
 function sigNum(v,suffix){return (v==null||v!==v)?'—':(v+(suffix||''));}
+// Which day the Budget payload is on, cycle-first (D113), every access
+// defaulted: an etBagCache replay of an old payload has no cycle fields and
+// must fall back to the calendar day it showed before — never "day null".
+function cycleDayLabel(b){b=b||{};
+  if(b.cycleStart&&b.cycleDay!=null&&b.cycleDays!=null)return{day:b.cycleDay,days:b.cycleDays,cycle:true,start:String(b.cycleStart).slice(0,10),end:b.cycleEnd?String(b.cycleEnd).slice(0,10):null};
+  if(b.dayOfMonth!=null&&b.daysInMonth!=null)return{day:b.dayOfMonth,days:b.daysInMonth,cycle:false};
+  return null;}
 function sigAt(ts){if(!ts)return '';try{return new Date(ts).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}catch(e){return ''}}
 // The only hand-rolled graphic here: one <svg>, one <polyline> per series, with
 // shared scaling. No charting dependency — there is no build step, and the
@@ -7769,7 +7777,8 @@ function renderCostWidget(b){
     });
   }
   h+='</div>';
-  h+='<div style="font-size:8px;color:var(--muted);text-align:right;margin:0 2px 16px">resets monthly · '+esc(b.month||'')+'</div>';
+  var l=cycleDayLabel(b);
+  h+='<div style="font-size:8px;color:var(--muted);text-align:right;margin:0 2px 16px">'+(l&&l.cycle?'cycle from '+esc(l.start)+(l.end?' · resets '+esc(l.end):''):'resets monthly · '+esc(b.month||''))+'</div>';
   return h;
 }
 function renderVerdict(bt){

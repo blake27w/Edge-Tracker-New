@@ -1334,7 +1334,7 @@ ok('the schema latch rides every exit of nfl-line-move, not only the main return
     && /update nfl_line_moves set sport = 'NFL' where sport is null/.test(schemaSql),
     'the DDL is hand-run; the file is the record of what to run');
 }
-// ── 16. CLV alarm population ────────────────────────────────────
+// ── 17. CLV alarm population ────────────────────────────────────
 // Production 2026-11-06: "15 plays past close with only one snapshot batch"
 // on every run while line_snapshots took 60k rows in three hours. Seven of
 // the fifteen were in-game plays (`monitor_scores.live`) that run() never
@@ -1349,7 +1349,7 @@ ok('clv-tracker reads `live` from monitor_scores and keeps in-play bets out of t
   && /if \(noClose >= ALARM_MIN && !records\.length\)/.test(clvSrc),
   'an in-game play is rejected by capture() as unmeasurable (entry >= close) and, counted into the alarm population, blames snapshot coverage for a bet that could never have had a close (D98)');
 
-// ── 17. The post-tip polling tail ───────────────────────────────
+// ── 18. The post-tip polling tail ───────────────────────────────
 // The tail used to be an unconditional -3.5h, so the last tip of a night held
 // its whole league on the 4-minute STRIKE cadence until ~3.5h later — roughly
 // 136 fetches a night on the tail alone, almost all of them after every
@@ -1407,7 +1407,7 @@ ok('both tail knobs are documented for the operator',
   /ODDS_LIVE_SPORTS/.test(envExample) && /ODDS_POSTTIP_MIN/.test(envExample),
   'the live config wins over the repo (D92), so an undocumented knob is an unusable one');
 
-// ── 18. The owed `alter column` statements for the median price (D104/D108) ──
+// ── 19. The owed `alter column` statements for the median price (D104/D108) ──
 // `price` holds a consensus MEDIAN, which lands on a half whenever the book
 // count is even, and both columns were declared `integer`. PostgREST applies a
 // batch insert as ONE statement, so a single half-point consensus discarded
@@ -1440,8 +1440,41 @@ for (const [name, src] of [['signal-engine', sigSrc], ['public-fade', fadeSrc], 
     && /const BLOCKED_WRITE = '[^0-9']+';/.test(code),
     'a `catch { warn }` under a summary reporting the count BUILT is how nine lost runs read as nine successes; and the blocked reason must be a constant literal with no counts, or the orchestrator reads every run as a new fault (D80)');
 }
+// And the dedupe key is recorded when the row LANDS, not when it is built:
+// a key set at build time survives a rejected batch, so the next run built
+// nothing, reported `written 0, lost 0`, and the block self-cleared while
+// every play was still being dropped (D115). The seed from the DB's pending
+// rows is folded in after the insert too — those rows landed by definition.
+for (const [name, src, set] of [['signal-engine', sigSrc, 'persisted'], ['public-fade', fadeSrc, 'fadePersisted']]) {
+  const code = codeOnly(src);
+  const ins = code.indexOf("await db.insert('monitor_scores'");
+  const add = code.indexOf(`${set}.add(`);
+  ok(`${name} records a dedupe key only after its monitor_scores row landed`,
+    ins > 0 && add > ins,
+    `the first \`${set}.add(\` must come after the insert — a key added while building the row is a row the next run will never re-attempt`);
+  ok(`${name} seeds its landed set from the slate's pending and graded rows, never expired ones`,
+    /in: \{ game_id: slateIds, status: \['pending', 'win', 'loss', 'push'\] \}, limit: PREREAD_LIMIT/.test(code) && !/match: \{ status: 'pending'/.test(code),
+    'the sets live in process memory; without the bounded pre-read a restart re-writes every current row; a pending-only filter hides a graded row on a game still on the slate, so a restart in that window rebuilds it; and an expired row must not seed — a rescheduled game carries one beside a legitimately fresh play (grading keeper note)');
+}
+ok('public-fade seeds from fade rows only',
+  /match: \{ tier: 'FADE \(obs\)' \}/.test(codeOnly(fadeSrc)),
+  'a signal-engine play on the same key must not mask a fade');
+// The PWA's two calendar-day sites read cycle-first through one defaulted
+// helper; "resets monthly" survives only as the fallback for a payload with
+// no cycle (an old backend, or an etBagCache replay).
+ok('cycleDayLabel is defined and read at both sites',
+  /function cycleDayLabel\(b\)\{b=b\|\|\{\};/.test(html)
+  && /if\(b\.cycleStart&&b\.cycleDay!=null&&b\.cycleDays!=null\)return\{/.test(html)
+  && /var l=cycleDayLabel\(bd\);/.test(html)
+  && /var l=cycleDayLabel\(b\);/.test(html)
+  && /\(l\.cycle\?'cycle day ':'day '\)/.test(html),
+  'an old cached payload has no cycle fields — every access is defaulted inside the helper so the strip never reads "day null of null"');
+ok('"resets monthly" appears only inside the cycleStart-guarded fallback',
+  html.split('\n').filter((ln) => ln.includes('resets monthly')).length === 1
+  && /l&&l\.cycle\?'cycle from '\+esc\(l\.start\)\+\(l\.end\?' · resets '\+esc\(l\.end\):''\):'resets monthly · '\+esc\(b\.month\|\|''\)/.test(html),
+  'the Budget panel speaks in billing-cycle days (D113); a footer that still says monthly beside it is wrong whenever the cycle is known');
 
-// ── 19. Splits tab (📊 Splits home tab) ──────────────────────────
+// ── 20. Splits tab (📊 Splits home tab) ──────────────────────────
 // A ninth home tab registered at the SAME seven anchors as Signal (§14): a
 // missed anchor is a tile that renders nothing, or a tab that stops being
 // live. The join is server-side (games/splits.js); the PWA reads the bag it
