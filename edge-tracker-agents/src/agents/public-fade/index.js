@@ -26,6 +26,12 @@ const fadePersisted = new Set();
 // is one an earlier run could not land (`data.retried`).
 const fadeBuilt = new Set();
 let pendingReadWarned = false;
+// PostgREST's default `max-rows` (1000) clamps a larger `limit` silently; a
+// pre-read answered with exactly this many rows may have dropped keys, which
+// the seed would then treat as "not landed". Said once per process.
+const PREREAD_LIMIT = 1000;
+let prereadCapWarned = false;
+const PREREAD_CAPPED = `public-fade pending read returned ${PREREAD_LIMIT} rows (the PostgREST max-rows clamp) — dedupe coverage may be incomplete`;
 // Constant literal, no counts: the orchestrator treats a changed `blocked`
 // reason as a new fault and resets the streak (D80), so an interpolated count
 // would read `blockedRuns: 1` forever and churn reportDegraded every run.
@@ -99,12 +105,19 @@ async function run() {
   // tell gets its own signal id, so the per-signal CLV scorecard can tell us
   // WHICH fade tells actually beat the close (fade_rlm vs fade_freeze etc.).
   const gradeable = [];
+  // In-batch dedupe: public-splits has none, so two splits rows on the same
+  // game|market|fade_side are ordinary Claude output and would land as two
+  // identical monitor_scores rows. (signal-engine needs no such set: its keys
+  // per game are total|Under, total|Over, spread|side, ml|side — distinct by
+  // construction.)
+  const seen = new Set();
   for (const r of rows) {
     if (!r.fade_side) continue;
     const g = byId[r.game_id];
     if (!g) continue;
     const key = `${r.game_id}|${r.market}|${r.fade_side}`;
-    if (fadePersisted.has(key)) continue;
+    if (fadePersisted.has(key) || seen.has(key)) continue;
+    seen.add(key);
     const m = computeMarkets(g);
     let line = null, price = null;
     if (r.market === 'total') line = g.consensusTotal ?? m.total.consensus;
@@ -127,15 +140,18 @@ async function run() {
       status: 'pending', scored_at: now,
     });
   }
-  // Rows already pending in the DB for this slate are landed by definition:
-  // seed the set from them so a restart is idempotent without a unique index.
-  // Bounded to the slate and keyed on the fade tier so only fade rows seed it.
+  // Rows the DB already holds for this slate are landed by definition: seed
+  // the set from them so a restart is idempotent without a unique index. No
+  // status filter — a graded row on a game still on the slate must suppress a
+  // rebuild too. Bounded to the slate and keyed on the fade tier so only fade
+  // rows seed it.
   const pendingKeys = new Set();
   if (gradeable.length) {
     try {
       const slateIds = [...new Set(games.map((g) => g.game_id))];
-      const ex = await db.select('monitor_scores', 'game_id,market,side', { match: { status: 'pending', tier: 'FADE (obs)' }, in: { game_id: slateIds }, limit: 3000 });
+      const ex = await db.select('monitor_scores', 'game_id,market,side', { match: { tier: 'FADE (obs)' }, in: { game_id: slateIds }, limit: PREREAD_LIMIT });
       for (const r of ex) pendingKeys.add(`${r.game_id}|${r.market}|${r.side}`);
+      if (ex.length >= PREREAD_LIMIT && !prereadCapWarned) { prereadCapWarned = true; logger.warn('public-fade', PREREAD_CAPPED); }
     } catch (e) {
       // Memory-only dedupe until the next run that reads; said once per process.
       if (!pendingReadWarned) { pendingReadWarned = true; logger.warn('public-fade', `pending read failed — memory dedupe only: ${e.message}`); }

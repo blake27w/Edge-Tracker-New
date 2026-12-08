@@ -52,6 +52,12 @@ const alerted = new Set();
 // instead of recording them as written (D115).
 const persisted = new Set();
 let pendingReadWarned = false;
+// PostgREST's default `max-rows` (1000) clamps a larger `limit` silently; a
+// pre-read answered with exactly this many rows may have dropped keys, which
+// the seed would then treat as "not landed". Said once per process.
+const PREREAD_LIMIT = 1000;
+let prereadCapWarned = false;
+const PREREAD_CAPPED = `signal-engine pending read returned ${PREREAD_LIMIT} rows (the PostgREST max-rows clamp) — dedupe coverage may be incomplete`;
 const keyOf = (p) => `${p.game_id}|${p.market}|${p.side}`;
 // Constant literal, no counts: the orchestrator treats a changed `blocked`
 // reason as a new fault and resets the streak (D80), so an interpolated count
@@ -303,8 +309,9 @@ async function run() {
   // time, so keying the write on it meant a rejected batch left the keys set
   // and the rows gone, and the next run reported `written 0, lost 0` as if
   // nothing was owed (the D108 gap). `persisted` is marked only after the
-  // insert returns, and is seeded from the DB's pending rows for this slate so
-  // a restart does not re-write every current play.
+  // insert returns, and is seeded from the DB's rows for this slate (any
+  // status — a graded row on a game still on the slate must suppress a rebuild
+  // too) so a restart does not re-write every current play.
   // `newAlerts.length` is what was BUILT; `written` is what LANDED. PostgREST
   // applies the batch as one statement, so one rejected row loses the whole
   // run — and `catch { warn }` under a summary that still read "N new" is why
@@ -320,8 +327,9 @@ async function run() {
     // its limits; chunk at 200 ids if the slate ever grows.
     try {
       const slateIds = [...new Set(games.map((g) => g.game_id))];
-      const ex = await db.select('monitor_scores', 'game_id,market,side', { match: { status: 'pending' }, in: { game_id: slateIds }, limit: 3000 });
+      const ex = await db.select('monitor_scores', 'game_id,market,side', { in: { game_id: slateIds }, limit: PREREAD_LIMIT });
       for (const r of ex) pendingKeys.add(`${r.game_id}|${r.market}|${r.side}`);
+      if (ex.length >= PREREAD_LIMIT && !prereadCapWarned) { prereadCapWarned = true; logger.warn('signal', PREREAD_CAPPED); }
     } catch (e) {
       // Memory-only dedupe until the next run that reads; said once per process.
       if (!pendingReadWarned) { pendingReadWarned = true; logger.warn('signal', `pending read failed — memory dedupe only: ${e.message}`); }

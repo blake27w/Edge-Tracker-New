@@ -23,8 +23,12 @@
 // already went, a rejected row must not re-send it. The DB dedupe is a
 // separate set, which is the point of the change.
 //
-// The pre-read is bounded to the slate (`in.game_id`) and filtered to pending
-// rows; when it throws, the run still writes (memory-only dedupe, warned once).
+// The pre-read is bounded to the slate (`in.game_id`) with NO status filter
+// (a graded row on a game still on the slate suppresses a rebuild too); when it
+// throws, the run still writes (memory-only dedupe, warned once). A read that
+// comes back with exactly PREREAD_LIMIT rows (PostgREST's max-rows clamp)
+// warns once per process and still writes. And public-fade dedupes within a
+// batch: two identical splits rows build one monitor_scores row.
 // ══════════════════════════════════════════════════════════════
 import { test, mock, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -68,7 +72,7 @@ const SIGNAL_KEY = `${GAME_ID}|ml|${HOME}`;
 const FADE_KEY = `${GAME_ID}|ml|${AWAY}`;
 
 const slate = [game];
-const dbState = { rejectNext: false, selectThrows: false, insertReturns: null };
+const dbState = { rejectNext: false, selectThrows: false, insertReturns: null, selectPad: 0 };
 const inserts = [];   // { table, rows }
 const selects = [];   // { table, columns, opts }
 // What the table holds: rows a landed insert put there, plus `foreign` rows
@@ -88,10 +92,14 @@ before(async () => {
         selects.push({ table, columns, opts });
         if (dbState.selectThrows) throw new Error('select monitor_scores: canceling statement due to statement timeout');
         if (table !== 'monitor_scores') return [];
-        return [...landed, ...foreign]
+        const out = [...landed, ...foreign]
           .filter((r) => Object.entries(opts.match || {}).every(([k, v]) => r[k] === v))
           .filter((r) => Object.entries(opts.in || {}).every(([k, vals]) => vals.includes(r[k])))
           .map(({ game_id, market, side }) => ({ game_id, market, side }));
+        // Padding rows stand in for a clamped read: keys on no slate game, so
+        // they suppress nothing — only the count matters.
+        for (let i = out.length; i < dbState.selectPad; i++) out.push({ game_id: `pad-${i}`, market: 'ml', side: 'x' });
+        return out;
       },
       async insert(table, rows) {
         inserts.push({ table, rows });
@@ -183,18 +191,18 @@ test('the notification dedupe is separate: one alert across the three signal run
   assert.equal(sig[0].data.newAlerts, 1); assert.equal(sig[1].data.newAlerts, 0); assert.equal(sig[2].data.newAlerts, 0);
 });
 
-test('the pre-read is bounded to the slate and filtered to pending rows', () => {
+test('the pre-read is bounded to the slate and carries no status filter', () => {
   const ms = selects.filter((s) => s.table === 'monitor_scores');
   assert.ok(ms.length >= 2, 'both agents read before their first write');
   for (const s of ms) {
-    assert.equal(s.opts.match.status, 'pending', 'only live (ungraded) rows seed the set');
+    assert.equal(s.opts.match?.status, undefined, 'a graded row on a slate game must seed the set too — no status filter');
     assert.deepEqual(s.opts.in.game_id, [GAME_ID], 'the read is keyed to the slate ids, not the whole table');
-    assert.ok(s.opts.limit > 0);
+    assert.equal(s.opts.limit, 1000, 'the limit is PostgREST\'s default max-rows: anything above it is clamped silently');
   }
   // public-fade seeds from fade rows only, so a fade cannot be masked by a
   // signal-engine play on the same key.
-  assert.ok(ms.some((s) => s.opts.match.tier === 'FADE (obs)'), 'public-fade reads its own tier');
-  assert.ok(ms.some((s) => s.opts.match.tier === undefined), 'signal-engine reads pending plays');
+  assert.ok(ms.some((s) => s.opts.match?.tier === 'FADE (obs)'), 'public-fade reads its own tier');
+  assert.ok(ms.some((s) => s.opts.match?.tier === undefined), 'signal-engine reads every row on the slate');
   // Run 3 had nothing to persist, so there was nothing to read.
   assert.equal(ms.length, 4, 'the read runs only when there is a candidate not already known as landed');
 });
@@ -277,7 +285,7 @@ test('the read comes back: rows the DB already holds are not re-written, unknown
   assert.equal(msReads().length, readsBefore + 2, 'both agents read again now that they have a candidate');
   for (const r of reads) {
     assert.deepEqual(r.opts.in.game_id, [GAME_ID, GAME_ID2, GAME_ID3, GAME_ID4], 'the read names the whole current slate');
-    assert.equal(r.opts.limit, 3000);
+    assert.equal(r.opts.limit, 1000);
   }
   assert.equal(notifications, 4, 'games 3 and 4 alerted: the notification set is memory-only — a row in the DB is not an SMS that went');
 });
@@ -313,7 +321,7 @@ test('signal-engine and public-fade on the SAME key are separate sets: both land
   // the pending play on the same key did not suppress the fade. (The reverse
   // is the pre-existing gap the spec notes and does not fix: signal-engine's
   // read has no tier filter, so a fade row landed FIRST would mask the play.)
-  const fadeRead = msReads().filter((s) => s.opts.match.tier === 'FADE (obs)').at(-1);
+  const fadeRead = msReads().filter((s) => s.opts.match?.tier === 'FADE (obs)').at(-1);
   assert.deepEqual(fadeRead.opts.in.game_id, [GAME_ID, GAME_ID2, GAME_ID3, GAME_ID4, GAME_ID5]);
   assert.equal(landed.filter((r) => keyOf(r) === key).length, 2, 'the table holds both rows');
   // Next run: each set holds its own copy of the key; nothing is re-sent.
@@ -322,4 +330,68 @@ test('signal-engine and public-fade on the SAME key are separate sets: both land
   assert.equal(msInserts().length, before + 2, 'no third row for the shared key');
   assert.equal(s9.data.written + s9.data.lost + f9.data.written + f9.data.lost, 0);
   assert.equal(s9.blocked, undefined); assert.equal(f9.blocked, undefined);
+});
+
+// ── Review corrections to D115 ───────────────────────────────────
+const GAME_ID6 = 'g-nba-6', HOME6 = 'Milwaukee Bucks', AWAY6 = 'Chicago Bulls';
+const GAME_ID7 = 'g-nba-7', HOME7 = 'New York Knicks', AWAY7 = 'Brooklyn Nets';
+const GAME_ID8 = 'g-nba-8', HOME8 = 'Memphis Grizzlies', AWAY8 = 'New Orleans Pelicans';
+
+test('public-fade dedupes within a batch: two identical splits rows build ONE monitor_scores row', async () => {
+  const g6 = mkGame(GAME_ID6, HOME6, AWAY6);
+  // public-splits has no dedupe of its own: the same split twice is ordinary output.
+  intelById[GAME_ID6].splits.push({ ...intelById[GAME_ID6].splits[0] });
+  slate.push(g6);
+  const before = msInserts().length;
+  await signal.run();
+  const f = await fade.run();
+  const fadeIns = msInserts().slice(before).filter((i) => i.rows[0].tier === 'FADE (obs)');
+  assert.equal(fadeIns.length, 1, 'one fade insert');
+  assert.deepEqual(fadeIns[0].rows.map(keyOf), [`${GAME_ID6}|ml|${AWAY6}`], 'the duplicate split collapsed to one row');
+  assert.equal(f.data.written, 1); assert.equal(f.data.lost, 0); assert.equal(f.data.graded, 1);
+  assert.equal(landed.filter((r) => keyOf(r) === `${GAME_ID6}|ml|${AWAY6}`).length, 1, 'the table holds one fade row for the key');
+});
+
+test('a GRADED row on a game still on the slate suppresses a rebuild: the seed carries no status filter', async () => {
+  slate.push(mkGame(GAME_ID7, HOME7, AWAY7));
+  // A previous process landed both rows and grading has already settled them;
+  // the game is still inside the slate window (a restart in that gap).
+  foreign.push(
+    { game_id: GAME_ID7, market: 'ml', side: HOME7, tier: '1.5u', status: 'win' },
+    { game_id: GAME_ID7, market: 'ml', side: AWAY7, tier: 'FADE (obs)', status: 'loss' },
+  );
+  const before = msInserts().length, readsBefore = msReads().length;
+  const s = await signal.run();
+  const f = await fade.run();
+  assert.equal(msInserts().length, before, 'neither agent re-wrote the finished game');
+  assert.equal(msReads().length, readsBefore + 2, 'both agents read — the candidate was unknown to memory');
+  for (const [name, r] of [['signal-engine', s], ['public-fade', f]]) {
+    assert.equal(r.data.written, 0, name); assert.equal(r.data.lost, 0, name); assert.equal(r.blocked, undefined, name);
+  }
+});
+
+test('a pre-read answered with exactly the limit warns once per process and still writes', async () => {
+  slate.push(mkGame(GAME_ID8, HOME8, AWAY8));
+  dbState.selectPad = 1000;
+  const capped = () => logs.warn.filter((l) => /max-rows clamp/.test(l));
+  assert.equal(capped().length, 0, 'no earlier read was clamped');
+  // Run A: the batch is rejected, so the same candidate reads again in run B.
+  dbState.rejectNext = true;
+  const sA = await signal.run(); const fA = await fade.run();
+  assert.equal(sA.data.lost, 1); assert.equal(fA.data.lost, 1);
+  assert.equal(capped().length, 2, 'one warn per agent, naming the clamp');
+  assert.match(capped()[0], /signal-engine pending read returned 1000 rows/);
+  assert.match(capped()[1], /public-fade pending read returned 1000 rows/);
+  assert.match(capped()[0], /dedupe coverage may be incomplete/);
+  // Run B: still clamped; the insert is neither blocked nor skipped.
+  dbState.rejectNext = false;
+  const before = msInserts().length;
+  const sB = await signal.run(); const fB = await fade.run();
+  const ms = msInserts().slice(before);
+  assert.equal(ms.length, 2, 'a clamped read never skips the insert');
+  assert.deepEqual(ms[0].rows.map(keyOf), [`${GAME_ID8}|ml|${HOME8}`]);
+  assert.deepEqual(ms[1].rows.map(keyOf), [`${GAME_ID8}|ml|${AWAY8}`]);
+  assert.equal(sB.data.written, 1); assert.equal(fB.data.written, 1);
+  assert.equal(capped().length, 2, 'the clamp is said once per process, not once per run');
+  dbState.selectPad = 0;
 });
