@@ -7,3 +7,6 @@
 # These cover the repo root, which had none.
 .DS_Store
 *.log
+
+# Ledger: the owner's own plays and CLV with stakes/books/tickets — NEVER commit
+ledger/private/
