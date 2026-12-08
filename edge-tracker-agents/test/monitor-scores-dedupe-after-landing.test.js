@@ -68,9 +68,14 @@ const SIGNAL_KEY = `${GAME_ID}|ml|${HOME}`;
 const FADE_KEY = `${GAME_ID}|ml|${AWAY}`;
 
 const slate = [game];
-const dbState = { rejectNext: false, selectThrows: false };
+const dbState = { rejectNext: false, selectThrows: false, insertReturns: null };
 const inserts = [];   // { table, rows }
 const selects = [];   // { table, columns, opts }
+// What the table holds: rows a landed insert put there, plus `foreign` rows
+// another writer left. The select mock honours `match` and `in` the way
+// PostgREST would, so a read sees exactly what the DB would show it.
+const landed = [];
+const foreign = [];
 const logs = { info: [], warn: [], error: [] };
 let notifications = 0;
 let signal, fade;
@@ -82,12 +87,17 @@ before(async () => {
       async select(table, columns, opts) {
         selects.push({ table, columns, opts });
         if (dbState.selectThrows) throw new Error('select monitor_scores: canceling statement due to statement timeout');
-        return [];
+        if (table !== 'monitor_scores') return [];
+        return [...landed, ...foreign]
+          .filter((r) => Object.entries(opts.match || {}).every(([k, v]) => r[k] === v))
+          .filter((r) => Object.entries(opts.in || {}).every(([k, vals]) => vals.includes(r[k])))
+          .map(({ game_id, market, side }) => ({ game_id, market, side }));
       },
       async insert(table, rows) {
         inserts.push({ table, rows });
         if (table === 'monitor_scores' && dbState.rejectNext) throw new Error(REJECTION);
-        return { data: [], count: Array.isArray(rows) ? rows.length : 1 };
+        if (table === 'monitor_scores') landed.push(...rows);
+        return dbState.insertReturns || { data: [], count: Array.isArray(rows) ? rows.length : 1 };
       },
     },
   });
@@ -213,4 +223,103 @@ test('a failed pre-read warns once and the run still writes', async () => {
   assert.equal(s5.blocked, undefined); assert.equal(f5.blocked, undefined);
   assert.equal(warned().length, 2, 'the read failure is said once per process, not once per run');
   assert.equal(notifications, 2, 'the new game alerted once, in run 4');
+});
+
+// Later slates. The split's public side defaults to HOME (the fixture above);
+// signal-engine follows the steam onto HOME regardless, so a public side of
+// AWAY puts BOTH agents on `game|ml|HOME` — the cross-talk fixture.
+function mkGame(id, home, away, { publicSide = home } = {}) {
+  intelById[id] = {
+    splits: [{ sport: 'NBA', game_id: id, market: 'ml', side: publicSide, bets_pct: 80, handle_pct: 62, divergence: -18, rlm: true }],
+    sharp: [{ game_id: id, market: 'h2h', side: home, detail: 'steam: 3 books moved +110 → +115' }],
+    weather: [], injuries: [], schedule: [], mlbContext: [], umpire: [], lineup: [], bullpenFatigue: [],
+  };
+  return {
+    sport: 'NBA', game_id: id, home, away, commence_time: '2026-11-07T23:30:00Z',
+    books: {
+      dk: { label: 'DK', markets: { [`h2h:${home}`]: { price: 110 }, [`h2h:${away}`]: { price: -130 } } },
+      fd: { label: 'FD', markets: { [`h2h:${home}`]: { price: 115 }, [`h2h:${away}`]: { price: -135 } } },
+    },
+  };
+}
+const msReads = () => selects.filter((s) => s.table === 'monitor_scores');
+const GAME_ID3 = 'g-nba-3', HOME3 = 'Phoenix Suns', AWAY3 = 'Dallas Mavericks';
+const GAME_ID4 = 'g-nba-4', HOME4 = 'Golden State Warriors', AWAY4 = 'Sacramento Kings';
+const GAME_ID5 = 'g-nba-5', HOME5 = 'LA Clippers', AWAY5 = 'Portland Trail Blazers';
+
+test('the read comes back: rows the DB already holds are not re-written, unknown rows are, and the warn does not re-fire', async () => {
+  dbState.selectThrows = false;
+  slate.push(mkGame(GAME_ID3, HOME3, AWAY3), mkGame(GAME_ID4, HOME4, AWAY4));
+  // Another writer (a previous process, say) already landed game 3's play and
+  // fade. Neither agent has them in memory — only the recovered read knows.
+  foreign.push(
+    { game_id: GAME_ID3, market: 'ml', side: HOME3, tier: '1.5u', status: 'pending' },
+    { game_id: GAME_ID3, market: 'ml', side: AWAY3, tier: 'FADE (obs)', status: 'pending' },
+  );
+  // And this insert answers without rows (the `returning: 'minimal'` shape):
+  // the spec records the key for every row SENT on an insert that did not throw.
+  dbState.insertReturns = { data: null, count: 0 };
+  const warnedBefore = logs.warn.length;
+  const before = msInserts().length, readsBefore = msReads().length;
+  const s6 = await signal.run();
+  const f6 = await fade.run();
+  const ms = msInserts().slice(before);
+  assert.equal(ms.length, 2, 'one insert per agent');
+  assert.deepEqual(ms[0].rows.map(keyOf), [`${GAME_ID4}|ml|${HOME4}`], 'signal-engine wrote only the game the DB did not have');
+  assert.deepEqual(ms[1].rows.map(keyOf), [`${GAME_ID4}|ml|${AWAY4}`], 'public-fade wrote only the game the DB did not have');
+  for (const [name, r] of [['signal-engine', s6], ['public-fade', f6]]) {
+    assert.equal(r.data.written, 1, name); assert.equal(r.data.lost, 0, name);
+    assert.equal(r.data.retried, 0, `${name}: a first attempt, not a self-heal`);
+    assert.equal(r.blocked, undefined, name);
+  }
+  assert.equal(logs.warn.length, warnedBefore, 'a read that succeeded has nothing to warn about — and the earlier failure is not repeated');
+  const reads = msReads().slice(-2);
+  assert.equal(msReads().length, readsBefore + 2, 'both agents read again now that they have a candidate');
+  for (const r of reads) {
+    assert.deepEqual(r.opts.in.game_id, [GAME_ID, GAME_ID2, GAME_ID3, GAME_ID4], 'the read names the whole current slate');
+    assert.equal(r.opts.limit, 3000);
+  }
+  assert.equal(notifications, 4, 'games 3 and 4 alerted: the notification set is memory-only — a row in the DB is not an SMS that went');
+});
+
+test('an insert that answered with no rows still recorded its keys: the next run owes nothing and does not read', async () => {
+  dbState.insertReturns = null;
+  const insertsBefore = msInserts().length, readsBefore = msReads().length;
+  const s7 = await signal.run();
+  const f7 = await fade.run();
+  assert.equal(msInserts().length, insertsBefore, 'nothing re-sent');
+  assert.equal(msReads().length, readsBefore, 'every candidate was already known as landed, so there was nothing to read for');
+  for (const [name, r] of [['signal-engine', s7], ['public-fade', f7]]) {
+    assert.equal(r.data.written, 0, name); assert.equal(r.data.lost, 0, name); assert.equal(r.data.retried, 0, name);
+    assert.equal(r.blocked, undefined, name);
+  }
+});
+
+test('signal-engine and public-fade on the SAME key are separate sets: both land, neither masks the other, neither re-sends', async () => {
+  slate.push(mkGame(GAME_ID5, HOME5, AWAY5, { publicSide: AWAY5 }));
+  const key = `${GAME_ID5}|ml|${HOME5}`;
+  const before = msInserts().length;
+  const s8 = await signal.run();
+  const f8 = await fade.run();
+  const ms = msInserts().slice(before);
+  assert.equal(ms.length, 2);
+  assert.deepEqual(ms[0].rows.map(keyOf), [key], 'signal-engine follows the steam onto HOME');
+  assert.deepEqual(ms[1].rows.map(keyOf), [key], 'public-fade fades the AWAY public onto HOME — the same key');
+  assert.notEqual(ms[0].rows[0].tier, 'FADE (obs)', 'the play row carries a unit tier');
+  assert.equal(ms[1].rows[0].tier, 'FADE (obs)', 'the fade row carries the fade tier');
+  assert.equal(s8.data.written, 1); assert.equal(f8.data.written, 1);
+  assert.equal(s8.data.lost, 0); assert.equal(f8.data.lost, 0);
+  // public-fade read AFTER the signal row landed, keyed to its own tier, so
+  // the pending play on the same key did not suppress the fade. (The reverse
+  // is the pre-existing gap the spec notes and does not fix: signal-engine's
+  // read has no tier filter, so a fade row landed FIRST would mask the play.)
+  const fadeRead = msReads().filter((s) => s.opts.match.tier === 'FADE (obs)').at(-1);
+  assert.deepEqual(fadeRead.opts.in.game_id, [GAME_ID, GAME_ID2, GAME_ID3, GAME_ID4, GAME_ID5]);
+  assert.equal(landed.filter((r) => keyOf(r) === key).length, 2, 'the table holds both rows');
+  // Next run: each set holds its own copy of the key; nothing is re-sent.
+  const s9 = await signal.run();
+  const f9 = await fade.run();
+  assert.equal(msInserts().length, before + 2, 'no third row for the shared key');
+  assert.equal(s9.data.written + s9.data.lost + f9.data.written + f9.data.lost, 0);
+  assert.equal(s9.blocked, undefined); assert.equal(f9.blocked, undefined);
 });

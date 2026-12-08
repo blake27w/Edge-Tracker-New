@@ -39,6 +39,30 @@ const PENDING = [
   { game_id: GAME_ID, market: 'ml', side: AWAY, tier: 'FADE (obs)', status: 'pending' },
 ];
 
+// A second game, for the slate that changes after the first run.
+const HOME2 = 'Denver Nuggets', AWAY2 = 'Utah Jazz';
+const GAME_ID2 = 'g-nba-2';
+const game2 = {
+  sport: 'NBA', game_id: GAME_ID2, home: HOME2, away: AWAY2,
+  commence_time: '2026-11-07T23:30:00Z',
+  books: {
+    dk: { label: 'DK', markets: { [`h2h:${HOME2}`]: { price: 110 }, [`h2h:${AWAY2}`]: { price: -130 } } },
+    fd: { label: 'FD', markets: { [`h2h:${HOME2}`]: { price: 115 }, [`h2h:${AWAY2}`]: { price: -135 } } },
+  },
+};
+const intel2 = {
+  splits: [{ sport: 'NBA', game_id: GAME_ID2, market: 'ml', side: HOME2, bets_pct: 80, handle_pct: 62, divergence: -18, rlm: true }],
+  sharp: [{ game_id: GAME_ID2, market: 'h2h', side: HOME2, detail: 'steam: 3 books moved +110 → +115' }],
+  weather: [], injuries: [], schedule: [], mlbContext: [], umpire: [], lineup: [], bullpenFatigue: [],
+};
+const intelById = { [GAME_ID]: intel, [GAME_ID2]: intel2 };
+const slate = [game];
+// The splits store, separate from the slate: a game that has left getGames()
+// can still have its split here for a while.
+const splitsStore = [...intel.splits];
+const dbState = { selectThrows: false };
+let signal, fade;
+
 const inserts = [];
 const selects = [];
 const logs = { info: [], warn: [], error: [] };
@@ -49,6 +73,7 @@ before(async () => {
     defaultExport: {
       async select(table, columns, opts) {
         selects.push({ table, columns, opts });
+        if (dbState.selectThrows) throw new Error('select monitor_scores: canceling statement due to statement timeout');
         // Honour the selectors the way PostgREST would: equality on every
         // `match` key, membership on `in`.
         return PENDING
@@ -64,9 +89,9 @@ before(async () => {
   });
   mock.module(import.meta.resolve('../src/store/index.js'), {
     namedExports: {
-      getGames: () => [game],
-      getIntel: (k) => (k === 'splits' ? intel.splits : []),
-      signalsForGame: () => intel,
+      getGames: () => slate,
+      getIntel: (k) => (k === 'splits' ? splitsStore : []),
+      signalsForGame: (id) => intelById[id],
       getPower: () => ({}),
       getPredMarket: () => null,
       getBacktest: () => null,
@@ -86,8 +111,8 @@ before(async () => {
       notifyAll: async () => ({ total: 0, email: true, sms: false }),
     },
   });
-  const signal = (await import('../src/agents/signal-engine/index.js')).default;
-  const fade = (await import('../src/agents/public-fade/index.js')).default;
+  signal = (await import('../src/agents/signal-engine/index.js')).default;
+  fade = (await import('../src/agents/public-fade/index.js')).default;
   signalRes = await signal.run();
   fadeRes = await fade.run();
 });
@@ -116,4 +141,51 @@ test('the seed reads are bounded to the slate and each agent reads its own rows'
   }
   assert.equal(ms.filter((s) => s.opts.match.tier === 'FADE (obs)').length, 1, 'public-fade seeds from fade rows only');
   assert.deepEqual(logs.warn.filter((l) => /pending read/.test(l)), [], 'a read that succeeded has nothing to warn about');
+});
+
+const msInserts = () => inserts.filter((i) => i.table === 'monitor_scores');
+const msReads = () => selects.filter((s) => s.table === 'monitor_scores');
+const keyOf = (r) => `${r.game_id}|${r.market}|${r.side}`;
+
+test('a game that leaves the slate is not rebuilt, and the read names only the games still on it', async () => {
+  // Game 1 is gone (its split lingers in the store); game 2 is new and the
+  // DB has nothing for it.
+  slate.splice(0, slate.length, game2);
+  splitsStore.push(...intel2.splits);
+  const readsBefore = msReads().length;
+  const s = await signal.run();
+  const f = await fade.run();
+  const ms = msInserts();
+  assert.deepEqual(ms.map((i) => i.rows.map(keyOf)), [[`${GAME_ID2}|ml|${HOME2}`], [`${GAME_ID2}|ml|${AWAY2}`]],
+    'only the new game was written — nothing for the game that left, even with its split still in the store');
+  assert.ok(ms.every((i) => i.rows.every((r) => r.game_id !== GAME_ID)), 'no row for the departed game');
+  const reads = msReads().slice(readsBefore);
+  assert.equal(reads.length, 2, 'one read per agent');
+  for (const r of reads) {
+    assert.deepEqual(r.opts.in.game_id, [GAME_ID2], 'the read is bounded to the CURRENT slate, not every game ever seen');
+    assert.equal(r.opts.match.status, 'pending');
+    assert.equal(r.opts.limit, 3000);
+  }
+  for (const [name, res] of [['signal-engine', s], ['public-fade', f]]) {
+    assert.equal(res.data.written, 1, name); assert.equal(res.data.lost, 0, name);
+    assert.equal(res.data.retried, 0, name); assert.equal(res.blocked, undefined, name);
+  }
+  assert.deepEqual(logs.warn.filter((l) => /pending read/.test(l)), []);
+});
+
+test('the seed was folded into the landed set: the game comes back while the read is down and is still not re-written', async () => {
+  slate.splice(0, slate.length, game, game2);
+  dbState.selectThrows = true;
+  const insertsBefore = msInserts().length, readsBefore = msReads().length;
+  const s = await signal.run();
+  const f = await fade.run();
+  assert.equal(msInserts().length, insertsBefore, 'nothing written: game 1 is known from the seed, game 2 from its own landed insert');
+  assert.equal(msReads().length, readsBefore, 'no candidate, so no read — the seed lives in the set, not in a per-run lookup');
+  assert.deepEqual(logs.warn.filter((l) => /pending read/.test(l)), [], 'a read that never ran cannot fail');
+  for (const [name, res] of [['signal-engine', s], ['public-fade', f]]) {
+    assert.equal(res.data.written, 0, name); assert.equal(res.data.lost, 0, name);
+    assert.equal(res.data.retried, 0, name); assert.equal(res.blocked, undefined, name);
+  }
+  assert.equal(s.data.qualifying, 2, 'both plays still qualify; both are already persisted');
+  assert.equal(f.data.count, 2);
 });
