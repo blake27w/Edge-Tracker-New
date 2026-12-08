@@ -1,4 +1,4 @@
-# Dedupe after landing (D108 follow-up) + cycle-budget cosmetics (#154)
+# Dedupe after landing (D108 follow-up) + cycle-budget cosmetics (#154) [SHIPPED 2026-12-08]
 
 Branch `fix/dedupe-before-insert`. One PR, two items. No DDL.
 
