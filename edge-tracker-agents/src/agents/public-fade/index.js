@@ -17,7 +17,15 @@ import { computeMarkets } from '../../games/lines.js';
 
 const PUBLIC_PCT = Number(process.env.FADE_PUBLIC_PCT) || 65;  // "heavy public" threshold
 const HANDLE_GAP = Number(process.env.FADE_HANDLE_GAP) || 8;   // bets% − handle% gap that signals money on the fade side
-const fadePersisted = new Set(); // game|market|fade already written to monitor_scores
+// game|market|fade whose monitor_scores row LANDED. A key enters only after a
+// successful insert, or is seeded from the DB's pending fade rows for the
+// current slate — never at build time, so a rejected batch rebuilds the same
+// rows next run and a restart does not re-write every current fade (D115).
+const fadePersisted = new Set();
+// game|market|fade built at least once this process — a candidate seen before
+// is one an earlier run could not land (`data.retried`).
+const fadeBuilt = new Set();
+let pendingReadWarned = false;
 // Constant literal, no counts: the orchestrator treats a changed `blocked`
 // reason as a new fault and resets the streak (D80), so an interpolated count
 // would read `blockedRuns: 1` forever and churn reportDegraded every run.
@@ -97,7 +105,6 @@ async function run() {
     if (!g) continue;
     const key = `${r.game_id}|${r.market}|${r.fade_side}`;
     if (fadePersisted.has(key)) continue;
-    fadePersisted.add(key);
     const m = computeMarkets(g);
     let line = null, price = null;
     if (r.market === 'total') line = g.consensusTotal ?? m.total.consensus;
@@ -110,6 +117,7 @@ async function run() {
     if (r.freeze) sigs.push({ tier: 3, id: 'fade_freeze', label: 'line frozen vs public' });
     const stake = Math.round(config.rules.unitDollars * 0.5 * 100) / 100;
     gradeable.push({
+      key,
       sport: r.sport, game_id: r.game_id, matchup: r.matchup, market: r.market,
       side: r.fade_side, line, price,
       raw_score: r.score, score: r.score, confidence: r.score, tier: 'FADE (obs)',
@@ -119,27 +127,50 @@ async function run() {
       status: 'pending', scored_at: now,
     });
   }
-  // `gradeable.length` is what was BUILT; `written` is what LANDED. PostgREST
+  // Rows already pending in the DB for this slate are landed by definition:
+  // seed the set from them so a restart is idempotent without a unique index.
+  // Bounded to the slate and keyed on the fade tier so only fade rows seed it.
+  const pendingKeys = new Set();
+  if (gradeable.length) {
+    try {
+      const slateIds = [...new Set(games.map((g) => g.game_id))];
+      const ex = await db.select('monitor_scores', 'game_id,market,side', { match: { status: 'pending', tier: 'FADE (obs)' }, in: { game_id: slateIds }, limit: 3000 });
+      for (const r of ex) pendingKeys.add(`${r.game_id}|${r.market}|${r.side}`);
+    } catch (e) {
+      // Memory-only dedupe until the next run that reads; said once per process.
+      if (!pendingReadWarned) { pendingReadWarned = true; logger.warn('public-fade', `pending read failed — memory dedupe only: ${e.message}`); }
+    }
+  }
+  const candidates = gradeable.filter((r) => !pendingKeys.has(r.key));
+  const retried = candidates.filter((r) => fadeBuilt.has(r.key)).length;
+  for (const r of candidates) fadeBuilt.add(r.key);
+  // `key` is the dedupe handle, not a monitor_scores column.
+  const toPersist = candidates.map(({ key, ...r }) => r);
+  // `toPersist.length` is what was BUILT; `written` is what LANDED. PostgREST
   // applies the batch as one statement, so one rejected row loses the whole
   // run — and `catch { warn }` under a summary that still read "N new →
   // grading" is why the half-point `price` median went unnoticed for nine runs
   // on the sibling table (D104, the D99 idiom). "Nothing happened" and "I
   // could not write it" must never look the same.
   let written = 0, lost = 0;
-  if (gradeable.length) {
-    try { await db.insert('monitor_scores', gradeable); written = gradeable.length; }
-    catch (e) {
-      lost = gradeable.length;
-      logger.error('public-fade', `persist: ${lost}/${gradeable.length} rows lost — ${e.message}`);
+  if (toPersist.length) {
+    try {
+      await db.insert('monitor_scores', toPersist);
+      written = toPersist.length;
+      for (const r of candidates) fadePersisted.add(r.key);
+    } catch (e) {
+      lost = toPersist.length;
+      logger.error('public-fade', `persist: ${lost}/${toPersist.length} rows lost — ${e.message}`);
     }
   }
+  for (const k of pendingKeys) fadePersisted.add(k);
 
   return {
-    summary: `${rows.length} fade spots (${gradeable.length} new → grading: ${written} written${lost ? `, ${lost} lost` : ''}) · public ≥${PUBLIC_PCT}% + market tell`,
+    summary: `${rows.length} fade spots (${toPersist.length} new → grading: ${written} written${lost ? `, ${lost} lost` : ''}) · public ≥${PUBLIC_PCT}% + market tell`,
     // A run that built fades and landed none of them succeeded while unable to
     // do its job — D80's definition, so it goes down the blocked channel.
     blocked: written === 0 && lost > 0 ? BLOCKED_WRITE : undefined,
-    data: { count: rows.length, graded: gradeable.length, written, lost },
+    data: { count: rows.length, graded: toPersist.length, written, lost, retried },
   };
 }
 

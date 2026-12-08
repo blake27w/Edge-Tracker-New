@@ -41,8 +41,18 @@ const TIER_POINTS = { 1: 20, 2: 10, 3: 3 };
 const CONF_CEILING = 95;   // nothing is ever a certainty — never let a play hit 100
 const STACK_DECAY = 0.6;   // correlated (same-id) signals decay: 1st full, then ×0.6, ×0.36 …
 
-// Plays we've already alerted on this process lifetime.
+// Plays we've already alerted on this process lifetime — the NOTIFICATION
+// dedupe. Set at build time on purpose: an alert must not re-fire when the
+// monitor_scores batch below is rejected (the SMS already went).
 const alerted = new Set();
+// Plays whose monitor_scores row LANDED — the DB dedupe, a separate concern
+// from `alerted`. A key enters only after a successful insert, or is seeded
+// from the pending rows already in the DB for the current slate, so a
+// rejected batch rebuilds the same rows next run while they still qualify
+// instead of recording them as written (D115).
+const persisted = new Set();
+let pendingReadWarned = false;
+const keyOf = (p) => `${p.game_id}|${p.market}|${p.side}`;
 // Constant literal, no counts: the orchestrator treats a changed `blocked`
 // reason as a new fault and resets the streak (D80), so an interpolated count
 // would read `blockedRuns: 1` forever and churn reportDegraded every run.
@@ -288,11 +298,13 @@ async function run() {
     }
   }
 
-  // Persist ONLY newly-qualified plays (newAlerts), not every cycle's full set —
-  // otherwise monitor_scores accumulates the same play every 2 minutes. The
-  // in-memory `alerted` set resets on restart, so ALSO dedupe against pending
-  // rows already in the DB (prevents the duplicate-play inflation that broke the
-  // CLV-record-vs-graded-play count).
+  // Persist every qualifying play whose row has not LANDED yet — not
+  // `newAlerts`: that set is the notification dedupe and is marked at build
+  // time, so keying the write on it meant a rejected batch left the keys set
+  // and the rows gone, and the next run reported `written 0, lost 0` as if
+  // nothing was owed (the D108 gap). `persisted` is marked only after the
+  // insert returns, and is seeded from the DB's pending rows for this slate so
+  // a restart does not re-write every current play.
   // `newAlerts.length` is what was BUILT; `written` is what LANDED. PostgREST
   // applies the batch as one statement, so one rejected row loses the whole
   // run — and `catch { warn }` under a summary that still read "N new" is why
@@ -300,24 +312,41 @@ async function run() {
   // table (D104, the D99 idiom). "Nothing happened" and "I could not write it"
   // must never look the same.
   let written = 0, lost = 0;
-  if (newAlerts.length) {
-    let pendingKeys = new Set();
+  let retried = 0;
+  let candidates = plays.filter((p) => !persisted.has(keyOf(p)));
+  const pendingKeys = new Set();
+  if (candidates.length) {
+    // Bounded to the slate: ~150 ids is a long PostgREST URL but well under
+    // its limits; chunk at 200 ids if the slate ever grows.
     try {
-      const ex = await db.select('monitor_scores', 'game_id,market,side', { match: { status: 'pending' }, limit: 3000 });
-      pendingKeys = new Set(ex.map((r) => `${r.game_id}|${r.market}|${r.side}`));
-    } catch (e) { /* if the read fails, fall back to the in-memory dedup only */ }
-    // commence_time is for the dashboard (via /plays); not a monitor_scores column.
-    const dbRows = newAlerts
-      .filter((p) => !pendingKeys.has(`${p.game_id}|${p.market}|${p.side}`))
-      .map(({ commence_time, ...r }) => r);
-    if (dbRows.length) {
-      try { await db.insert('monitor_scores', dbRows); written = dbRows.length; }
-      catch (e) {
-        lost = dbRows.length;
-        logger.error('signal', `play write: ${lost}/${dbRows.length} rows lost — ${e.message}`);
-      }
+      const slateIds = [...new Set(games.map((g) => g.game_id))];
+      const ex = await db.select('monitor_scores', 'game_id,market,side', { match: { status: 'pending' }, in: { game_id: slateIds }, limit: 3000 });
+      for (const r of ex) pendingKeys.add(`${r.game_id}|${r.market}|${r.side}`);
+    } catch (e) {
+      // Memory-only dedupe until the next run that reads; said once per process.
+      if (!pendingReadWarned) { pendingReadWarned = true; logger.warn('signal', `pending read failed — memory dedupe only: ${e.message}`); }
+    }
+    candidates = candidates.filter((p) => !pendingKeys.has(keyOf(p)));
+    // A candidate that is not new this run is one an earlier run built and
+    // could not land — the visible trace of a self-heal.
+    const newKeys = new Set(newAlerts.map(keyOf));
+    retried = candidates.filter((p) => !newKeys.has(keyOf(p))).length;
+  }
+  // commence_time is for the dashboard (via /plays); not a monitor_scores column.
+  const toPersist = candidates.map(({ commence_time, ...r }) => r);
+  if (toPersist.length) {
+    try {
+      await db.insert('monitor_scores', toPersist);
+      written = toPersist.length;
+      for (const p of candidates) persisted.add(keyOf(p));
+    } catch (e) {
+      lost = toPersist.length;
+      logger.error('signal', `play write: ${lost}/${toPersist.length} rows lost — ${e.message}`);
     }
   }
+  // Rows the DB already holds are landed by definition, whatever this run's
+  // insert did.
+  for (const k of pendingKeys) persisted.add(k);
   setPlays(plays);
 
   for (const p of newAlerts) {
@@ -341,7 +370,7 @@ async function run() {
     // reason is a CONSTANT literal: the orchestrator reads a changed reason as
     // a new fault and restarts the streak, so counts stay in the summary.
     blocked: written === 0 && lost > 0 ? BLOCKED_WRITE : undefined,
-    data: { qualifying: plays.length, newAlerts: newAlerts.length, scored: rows.length, written, lost },
+    data: { qualifying: plays.length, newAlerts: newAlerts.length, scored: rows.length, written, lost, retried },
   };
 }
 
