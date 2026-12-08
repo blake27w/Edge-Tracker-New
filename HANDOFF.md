@@ -9,6 +9,7 @@ Last updated: 2026-12-08 — **one PR open: `fix/dedupe-before-insert` — `sign
 3. **Run the DDL paste** (below). `nfl-line-move|blocked` and `sharp|blocked` are the only degraded keys and both are this paste.
 4. **Buy Anthropic credits.** `public-splits` reads `skipped — no Claude`; `public-fade` therefore has nothing to fade; the Splits tab shows `—`.
 5. **December's odds budget is on course to run out ~Dec 19.** See *The burn*.
+6. **Merge `feat/ledger-consolidation`, then run the ledger import** (see *Ledger consolidation*).
 
 ## OWED — Blake, Supabase SQL editor, one paste (unchanged since 2026-11-08)
 
@@ -32,6 +33,14 @@ alter table api_usage alter column budget type numeric;
 ```
 
 The `update` placeholder does not cast, so an unedited paste fails loudly and rolls the block back. No restart needed.
+
+## Ledger consolidation (PR `feat/ledger-consolidation`, D116)
+
+Brings the "Edge Tracker Ledger" claude.ai artifact into the repo; the artifact stops being a system of record. **Branch contents:** `ledger/models/` (the seven model files, verbatim: `price.py`, `clv.py`, `nflprops.py`, `nbaprops.py`, `nbaprops_v1.py`, `fetch_data.sh`, `README.txt`); `ledger/export/*.jsonl.gz` (board 2,587 · proj 324 · splits 58 · discrepancies 33 · meta 2 = **3,004 docs**, redacted to `owner`, built by `ledger/export/build-export.mjs`); `ledger/private/` gitignored at the root (plays/clv with stakes — never committed); `edge-tracker-agents/scripts/migrate-ledger.sql` (`ledger_docs` jsonb doc table, RLS on, no anon policy); `edge-tracker-agents/scripts/import-ledger.js` (dry run by default, `--write` upserts in chunks of 200 on `(collection, doc_id)`); `ledger/README.md`; `docs/archive-sweep.md`.
+
+**Import steps (after merge):** (1) paste `scripts/migrate-ledger.sql` in the Supabase SQL editor; (2) extract `ledger-private.tar.gz` at the repo root → `ledger/private/*.jsonl.gz`; (3) `cd edge-tracker-agents && node scripts/import-ledger.js` — dry run, no credentials needed, expect **3,206 docs with the private data (3,004 without)**; (4) `node --env-file=.env scripts/import-ledger.js --write`; non-zero exit on any failed chunk, row contents never logged.
+
+**Not done yet:** `lines` + `props` (~13.2k docs) are not exported — second pass. The scheduled cloud line-check task still writes to the artifact; it needs repo + Supabase access (service-role key) before it can write to `ledger_docs` instead.
 
 ## What this session shipped (PR `fix/dedupe-before-insert`, D115)
 
